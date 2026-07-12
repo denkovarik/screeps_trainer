@@ -1,0 +1,314 @@
+// The training run as an incrementally-steppable object, so the same loop can
+// be driven flat-out by the headless CLI or one-tick-at-a-time by the live
+// server (which is how you get to WATCH it learn in the room viewer).
+//
+// Curriculum: episodes grow the world as training progresses — more creeps
+// (1 up to 6) and a growing base (spawn-only, then +extensions, +container,
+// +storage), so the policy learns solo work first, then crowds and the full
+// delivery-priority chain. All creeps share ONE Q-table (a creep class).
+import fs from "node:fs";
+import path from "node:path";
+import {
+  BUILDER_NUM_ACTIONS, HarvesterEnv, NUM_ACTIONS, NUM_STATES,
+  TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, stateNames, type ResetOptions,
+} from "./env.js";
+import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
+import { QLearner } from "./qlearn.js";
+import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import type { TrainInfo } from "../shared.js";
+
+export type EpisodeStats = {
+  episode: number;
+  epsilon: number;
+  reward: number;
+  creeps: number;
+  harvesters: number;
+  upgraders: number;
+  builders: number;
+  delivered: number;
+  upgraded: number;
+};
+
+// The showcase world: the bare captured room, spawn funded, one creep.
+// Everything else — swarm, base, controller level — the policies build.
+// (Structures are no longer gifted: construction is a real RCL-gated,
+// energy-funded sim rule now.)
+export const ENDGAME: ResetOptions = {
+  spawnStartsFull: true,
+  flicker: false,
+  creeps: 1,
+};
+
+export type Policies = {
+  harvester?: QLearner;
+  upgrader?: QLearner;
+  builder?: QLearner;
+  transporter?: QLearner;
+};
+
+type Option = {
+  action: number;
+  state: number;
+  reward: number;    // within-option discounted return
+  gammaPow: number;  // gamma^k for the option so far
+  ticks: number;
+};
+
+export class TrainingRun {
+  readonly env: HarvesterEnv;
+  readonly agent: QLearner;        // the harvester class (shared by all of that role)
+  readonly upgrader: QLearner;     // the upgrader class
+  readonly builder: QLearner;      // the builder class (scripted at runtime)
+  readonly transporter: QLearner;  // the transporter class (learned)
+  readonly episodes: number;
+
+  epsilon: number;
+  readonly epsilonMin = 0.05;
+  readonly epsilonDecay: number;
+
+  episode = 1;
+  finished = false;
+  lastEpisode: EpisodeStats | null = null;
+  history: EpisodeStats[] = [];
+  onEpisodeEnd: ((s: EpisodeStats) => void) | null = null;
+
+  // Active option per creep: a macro COMMITS until the creep's abstract
+  // state changes (or a tick cap). Deciding every tick made exploration
+  // dither so badly the agent never completed a full load — and then
+  // "deliver at partial" (Track A's under-fill bug!) looked good.
+  private options = new Map<string, Option>();
+  private optionRoles = new Map<string, string>(); // creep id -> role (survives death)
+  private buildersFilling = new Map<string, boolean>(); // scripted-builder fill flags
+  private epReward = 0;
+  private static readonly OPTION_TICK_CAP = 150;   // no-op options end here
+  private static readonly SPAWNER_PERIOD = 25;     // spawner decides every N ticks
+
+  // Playback: no learning, no exploration — just the loaded policies playing
+  // the endgame showcase on repeat (the spawner grows the swarm itself).
+  static greedy(roomPath: string, policies: Policies, maxTicks = 800): TrainingRun {
+    const run = new TrainingRun(roomPath, 0, maxTicks, policies);
+    run.finished = true;
+    run.epsilon = 0;
+    run.env.reset(ENDGAME);
+    return run;
+  }
+
+  // solo: train the harvester class alone (1 creep, artificial source
+  // flicker for congestion robustness, spawner untouched). joint (default):
+  // train harvester + spawner together — NO artificial blocking, because
+  // the swarm the spawner builds crowds the sources for real, and fake
+  // blocks would poison the spawner's value estimates.
+  readonly solo: boolean;
+
+  // freezeHarvester: harvesters act greedily and learn nothing — the joint
+  // stage trains ONLY the spawner against stable workers. Cures the
+  // occasional collapse where exploration crowds poisoned the (already
+  // good) harvester table.
+  readonly freezeHarvester: boolean;
+
+  constructor(roomPath: string, episodes = 120, maxTicks = 800, policies: Policies = {},
+              epsilon0 = 1.0, solo = false, freezeHarvester = false) {
+    this.solo = solo;
+    this.freezeHarvester = freezeHarvester;
+    this.env = new HarvesterEnv(roomPath, maxTicks);
+    this.agent = policies.harvester ?? new QLearner(NUM_STATES, NUM_ACTIONS);
+    this.upgrader = policies.upgrader ?? new QLearner(NUM_STATES, UPGRADER_NUM_ACTIONS);
+    this.builder = policies.builder ?? new QLearner(NUM_STATES, BUILDER_NUM_ACTIONS);
+    this.transporter = policies.transporter ?? new QLearner(NUM_STATES, TRANSPORTER_NUM_ACTIONS);
+    this.episodes = episodes;
+    this.epsilon = epsilon0;
+    // Decay so epsilon lands near epsilonMin around 2/3 through the run.
+    this.epsilonDecay = Math.pow(this.epsilonMin, 1 / Math.max(1, episodes * 0.66));
+    this.env.reset(this.scenario());
+  }
+
+  // The curriculum: what the world looks like for the CURRENT episode.
+  // Swarm size is NOT scheduled (the spawner owns it), and the base is NOT
+  // gifted (construction is a real sim rule now) — only episode LENGTH
+  // ramps, linearly from ~400 ticks to the full maxTicks: early episodes
+  // iterate fast on the basics, late episodes are long enough for spawn
+  // investments, construction projects, and deep economies to pay off.
+  private scenario(): ResetOptions {
+    const t = (this.episode - 1) / Math.max(1, this.episodes);
+    const minTicks = Math.min(400, this.env.defaultTicks);
+    return {
+      ticks: Math.round(minTicks + (this.env.defaultTicks - minTicks) * t),
+      // Alternate the sink regimes so upgrade states keep getting visits.
+      spawnStartsFull: this.episode % 2 === 0,
+      // Artificial flicker only in solo mode: a lone creep never crowds a
+      // source, so the robustness pressure must be faked. In joint mode
+      // the spawner's swarm blocks sources for real.
+      flicker: this.solo,
+      creeps: 1,
+    };
+  }
+
+  // One WORLD tick (so a live viewer stays smooth); per-creep decisions
+  // happen at option boundaries. In greedy mode, acts without learning.
+  tick(): void {
+    const exploring = !this.finished;
+
+    // Workforce planning: the SCRIPTED governor (rl/governor.ts) decides
+    // hiring every SPAWNER_PERIOD ticks. Deterministic and human-legible —
+    // the learning lives in the creep classes. Solo mode: no hiring at all.
+    if (!this.solo && this.env.world.tick % TrainingRun.SPAWNER_PERIOD === 0) {
+      const order = scriptedGovernor(this.env);
+      if (order) this.env.trySpawn(order.buildIdx, order.role);
+    }
+
+    // NO auto-created sites, ever (Dennis, emphatically, 2026-07-12): a
+    // construction site exists in training only if the live snapshot
+    // captured one the USER placed on the real server.
+
+    const harvestersLearn = exploring && !this.freezeHarvester;
+    // Which table runs a creep, and whether that table is learning.
+    const agentFor = (role: string) => role === "harvester" ? this.agent
+      : role === "upgrader" ? this.upgrader
+      : role === "transporter" ? this.transporter
+      : this.builder;
+    const learns = (role: string) => role === "harvester" ? harvestersLearn : exploring;
+
+    const actions = new Map<string, number>();
+    for (const c of this.env.world.creeps) {
+      // Builders are SCRIPTED (no table, no learning): fill -> build while a
+      // site exists, trained-harvester behavior otherwise.
+      if (c.role === "builder") {
+        actions.set(c.id, scriptedBuilderAction(this.env, c, this.agent, this.buildersFilling));
+        continue;
+      }
+      let opt = this.options.get(c.id);
+      if (!opt) {
+        const s = this.env.stateOf(c);
+        opt = {
+          action: agentFor(c.role).choose(s, learns(c.role) ? this.epsilon : 0),
+          state: s,
+          reward: 0,
+          gammaPow: 1,
+          ticks: 0,
+        };
+        this.options.set(c.id, opt);
+      }
+      actions.set(c.id, opt.action);
+    }
+
+    const { rewards, done } = this.env.stepAll(actions);
+
+    // Creeps that died this tick leave orphaned options: close them as
+    // terminal (their reward stream ended with them). Role lookup is gone
+    // with the creep, so remember it per option would be cleaner — but the
+    // update targets the right table via the id prefix map kept below.
+    const alive = new Map(this.env.world.creeps.map(c => [c.id, c.role]));
+    for (const [id, opt] of this.options) {
+      if (alive.has(id)) continue;
+      const role = this.optionRoles.get(id) ?? "harvester";
+      if (learns(role)) agentFor(role).update(opt.state, opt.action, opt.reward, 0, true, opt.gammaPow);
+      this.options.delete(id);
+      this.optionRoles.delete(id);
+    }
+    for (const c of this.env.world.creeps) this.optionRoles.set(c.id, c.role);
+
+    for (const c of this.env.world.creeps) {
+      const opt = this.options.get(c.id);
+      if (!opt) continue; // spawned this very tick; first decision next tick
+      const r = rewards.get(c.id) ?? 0;
+      opt.reward += opt.gammaPow * r;
+      opt.gammaPow *= this.agent.gamma;
+      opt.ticks++;
+      if (exploring) this.epReward += r;
+
+      const sNow = this.env.stateOf(c);
+      const optionOver =
+        sNow !== opt.state || done || opt.ticks >= TrainingRun.OPTION_TICK_CAP;
+      if (optionOver) {
+        if (learns(c.role)) {
+          agentFor(c.role).update(opt.state, opt.action, opt.reward, sNow, done, opt.gammaPow);
+        }
+        this.options.delete(c.id);
+      }
+    }
+
+    if (done) {
+      if (exploring) {
+        this.lastEpisode = {
+          episode: this.episode,
+          epsilon: this.epsilon,
+          reward: this.epReward,
+          creeps: this.env.world.creeps.length,
+          harvesters: this.env.world.creeps.filter(c => c.role === "harvester").length,
+          upgraders: this.env.world.creeps.filter(c => c.role === "upgrader").length,
+          builders: this.env.world.creeps.filter(c => c.role === "builder").length,
+          delivered: this.env.world.energyDelivered,
+          upgraded: this.env.world.energyUpgraded,
+        };
+        this.history.push(this.lastEpisode);
+        this.onEpisodeEnd?.(this.lastEpisode);
+        this.episode++;
+        this.epsilon = Math.max(this.epsilonMin, this.epsilon * this.epsilonDecay);
+        if (this.episode > this.episodes) this.finished = true;
+      }
+      this.epReward = 0;
+      this.options.clear();
+      this.buildersFilling.clear();
+      this.env.reset(this.finished ? ENDGAME : this.scenario());
+    }
+  }
+
+  info(): TrainInfo {
+    return {
+      mode: this.finished ? "greedy" : "training",
+      episode: Math.min(this.episode, this.episodes),
+      episodes: this.episodes,
+      epsilon: this.finished ? 0 : this.epsilon,
+      lastReward: this.lastEpisode ? Math.round(this.lastEpisode.reward) : 0,
+      creeps: this.env.world.creeps.length,
+    };
+  }
+
+  policyTable(): string {
+    return this.classTable(this.agent, HARVESTER_ACTIONS);
+  }
+
+  upgraderTable(): string {
+    return this.classTable(this.upgrader, UPGRADER_ACTIONS);
+  }
+
+  builderTable(): string {
+    return this.classTable(this.builder, BUILDER_ACTIONS);
+  }
+
+  transporterTable(): string {
+    return this.classTable(this.transporter, TRANSPORTER_ACTIONS);
+  }
+
+  private classTable(agent: QLearner, actionNames: readonly string[]): string {
+    const names = stateNames();
+    const rows = names.map((n, s) => {
+      const vals = agent.valuesFor(s).map(v => v.toFixed(1).padStart(8));
+      return `  ${n.padEnd(26)} -> ${actionNames[agent.best(s)].padEnd(8)} (q: ${vals.join(" ")})`;
+    });
+    return [`  ${"state".padEnd(26)}    best     (q: ${actionNames.map(a => a.padStart(8)).join(" ")})`, ...rows].join("\n");
+  }
+
+
+  saveHarvesterPolicy(file: string): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(this.agent.toJSON()));
+  }
+
+  savePolicies(harvesterFile: string, upgraderFile?: string,
+               builderFile?: string, transporterFile?: string): void {
+    this.saveHarvesterPolicy(harvesterFile);
+    if (upgraderFile) {
+      fs.mkdirSync(path.dirname(upgraderFile), { recursive: true });
+      fs.writeFileSync(upgraderFile, JSON.stringify(this.upgrader.toJSON()));
+    }
+    if (builderFile) {
+      fs.mkdirSync(path.dirname(builderFile), { recursive: true });
+      fs.writeFileSync(builderFile, JSON.stringify(this.builder.toJSON()));
+    }
+    if (transporterFile) {
+      fs.mkdirSync(path.dirname(transporterFile), { recursive: true });
+      fs.writeFileSync(transporterFile, JSON.stringify(this.transporter.toJSON()));
+    }
+  }
+}

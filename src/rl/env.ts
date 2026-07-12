@@ -1,0 +1,358 @@
+// The harvester environment: reset()/step() around the sim, macro actions in,
+// reward out. The reward encodes Dennis's priority, not the behavior itself:
+// energy INTO structures pays 1.0/unit, energy into the controller pays
+// 0.5/unit, and every tick costs a little. Deliver-when-possible /
+// upgrade-otherwise has to EMERGE from those prices.
+//
+// Multi-creep: every creep runs the same policy (one shared Q-table — a
+// homogeneous swarm class, which is exactly Track B's "creep class" idea).
+// Each creep sees its own state and earns its own reward; crowding around
+// sources is real (creeps exclude each other), so with enough creeps the
+// congestion training comes from the swarm itself.
+import { BUILDER_ACTIONS, buffers, HARVESTER_ACTIONS, macroIntent, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import {
+  BODY_MENU, CREEP_LIFESPAN, loadWorld, stepWorld, trySpawnCreep,
+  UPGRADE_RANGE, type World,
+} from "../sim/world.js";
+import type { CreepIntent, CreepRole, SimCreep } from "../shared.js";
+
+// Tiered prices per unit of energy, by where it lands (Dennis's priority
+// order, 2026-07-12): spawn pays best, then extension, container, storage,
+// and upgrading the controller pays least — but still pays, so it stays the
+// right move when every sink is full.
+// ONE value system: a unit of energy is worth what it's worth WHERE IT SITS
+// (Dennis's priority ladder), and every reward is a change in colony wealth.
+// Hand-tuned per-role prices kept spawning arbitrage strategies (spawn-
+// withdraw farming, builders-as-haulers); wealth deltas make "moving energy
+// around" net zero by construction — only harvesting, banking it higher up
+// the ladder, building, and upgrading create value.
+export const WEALTH_WEIGHTS: Record<string, number> = {
+  spawn: 1.0,
+  extension: 0.8,
+  tower: 0.7, // defenses stay armed: third on Dennis's delivery ladder
+  container: 0.6,
+  storage: 0.4,
+};
+export const CONSTRUCTION_WEIGHT = 0.9; // energy embodied in sites/structures
+export const CONTROLLER_WEIGHT = 0.9;   // energy converted to controller progress
+export const TICK_PENALTY = 0.01;
+
+// Loitering: a creep that neither moves nor works for more than IDLE_GRACE
+// consecutive ticks bleeds extra reward — parked creeps clog paths.
+export const IDLE_GRACE = 5;
+export const IDLE_PENALTY = 0.05;
+
+// A creep is a depreciating asset: worth its build cost fresh, zero at
+// death. Buying one is wealth-neutral (spawn energy becomes creep value);
+// its DEPRECIATION is the ongoing cost it must out-earn to be worth having.
+export const creepValue = (c: SimCreep) => c.bodyCost * (c.ttl / CREEP_LIFESPAN);
+
+// State: carry bucket (empty / partial / full) x a context bit x
+// am-I-in-upgrade-range-of-the-controller. The context bit is role-specific:
+// harvesters see "is there anywhere to dump", upgraders see "is there stored
+// energy to withdraw". The at-controller bit exists because upgrading drains
+// 1 energy/tick, which parks the creep in "partial" for ~48 ticks AT the
+// controller — without the bit, that aliases with "partial after one harvest
+// tick at the source" and the two situations poison each other's Q-value.
+// Deliberately still tiny; the macro layer owns all other spatial reasoning.
+export const NUM_STATES = 12;
+export const NUM_ACTIONS = HARVESTER_ACTIONS.length;       // 3
+export const UPGRADER_NUM_ACTIONS = UPGRADER_ACTIONS.length; // 2 (refuel/upgrade)
+export const BUILDER_NUM_ACTIONS = BUILDER_ACTIONS.length;   // 4
+export const TRANSPORTER_NUM_ACTIONS = TRANSPORTER_ACTIONS.length; // 3 (loadup/fill/balance)
+
+export function vocabFor(role: CreepRole) {
+  return role === "harvester" ? HARVESTER_ACTIONS
+    : role === "upgrader" ? UPGRADER_ACTIONS
+    : role === "transporter" ? TRANSPORTER_ACTIONS
+    : BUILDER_ACTIONS;
+}
+
+export function stateNames(): string[] {
+  const carry = ["empty", "partial", "full"];
+  const sink = ["sinks-full", "sink-free"];
+  const at = ["afield", "at-ctrl"];
+  const names: string[] = [];
+  for (const c of carry) for (const s of sink) for (const a of at) names.push(`${c}/${s}/${a}`);
+  return names;
+}
+
+// The spawner is the workforce planner: state = harvester count x upgrader
+// count x how much it can afford (broke / cheap build / any build) x
+// early/late in the episode. Actions = wait, or order any BODY_MENU build
+// as either role; reward = the GLOBAL income stream minus per-creep upkeep.
+// Optimal swarm size, role mix, AND body composition are all its problem.
+// The early/late bit exists because a creep pays for itself over hundreds
+// of ticks: buying early is good, buying at the buzzer is pure loss, and
+// without the bit those opposite outcomes share one Q-cell.
+export const MAX_HARV_BUCKET = 10;  // 10+ aliases; above the measured optimum
+export const MAX_UPG_BUCKET = 5;    // 5+ upgraders is already a lot
+export const MAX_BLD_BUCKET = 3;    // builders are a small specialist corps
+const SPAWN_ROLES: CreepRole[] = ["harvester", "upgrader", "builder"];
+export const SPAWNER_STATES =
+  (MAX_HARV_BUCKET + 1) * (MAX_UPG_BUCKET + 1) * (MAX_BLD_BUCKET + 1) * 3 * 2 * 2;
+// wait + role x build. (Construction sites are the player's call now — the
+// governor just reads the site bit and staffs accordingly.)
+export const SPAWNER_ACTIONS = 1 + SPAWN_ROLES.length * BODY_MENU.length;
+export function spawnerStateNames(): string[] {
+  const names: string[] = [];
+  for (let h = 0; h <= MAX_HARV_BUCKET; h++)
+    for (let u = 0; u <= MAX_UPG_BUCKET; u++)
+      for (let b = 0; b <= MAX_BLD_BUCKET; b++)
+        for (const a of ["broke", "cheap", "flush"])
+          for (const t of ["early", "late"])
+            for (const s of ["nosite", "site"])
+              names.push(`h=${h}/u=${u}/b=${b}/${a}/${t}/${s}`);
+  return names;
+}
+export const SPAWNER_ACTION_NAMES = [
+  "wait",
+  ...SPAWN_ROLES.flatMap(r => BODY_MENU.map(b => `${r[0].toUpperCase()}:${b.name}`)),
+];
+// Decode an action index (1..) into role + build (BUILD is handled apart).
+export function spawnerActionSpec(action: number): { role: CreepRole; buildIdx: number } | null {
+  if (action <= 0 || action > SPAWN_ROLES.length * BODY_MENU.length) return null;
+  const i = action - 1;
+  return {
+    role: SPAWN_ROLES[Math.floor(i / BODY_MENU.length)],
+    buildIdx: i % BODY_MENU.length,
+  };
+}
+
+export type ResetOptions = {
+  spawnStartsFull?: boolean;
+  flicker?: boolean;   // artificial source blocking (crowding stand-in)
+  creeps?: number;
+  extensions?: number;
+  container?: boolean;
+  storage?: boolean;
+  ticks?: number;      // this episode's length (defaults to the env's default)
+};
+
+export class HarvesterEnv {
+  readonly roomPath: string;
+  readonly defaultTicks: number;
+  maxTicks: number; // current episode's length (curriculum ramps it up)
+  world!: World;
+
+  // Source flicker: the source nearest a creep randomly becomes "blocked"
+  // (crowded) and later unblocks — the condition that makes naive
+  // nearest-source bots ping-pong in mid-room. Used for LOW creep counts;
+  // once the swarm is big enough, real crowding takes over.
+  private flicker = false;
+  private blockedId: string | null = null;
+  private flickerAt = 0;
+
+  // Per-creep reward attribution baselines.
+  private prevDeliveredBy = new Map<string, Record<string, number>>();
+  private prevWithdrewBy = new Map<string, Record<string, number>>();
+  private prevUpgraded = new Map<string, number>();
+  // Consecutive do-nothing ticks per creep (no move, no store change).
+  private idleStreak = new Map<string, number>();
+
+  constructor(roomPath: string, maxTicks = 800) {
+    this.roomPath = roomPath;
+    this.defaultTicks = maxTicks;
+    this.maxTicks = maxTicks;
+    this.reset({});
+  }
+
+  reset(opts: ResetOptions): number {
+    this.maxTicks = opts.ticks ?? this.defaultTicks;
+    this.world = loadWorld(this.roomPath, {
+      spawnStartsFull: opts.spawnStartsFull ?? false,
+      creepCount: opts.creeps ?? 1,
+      extensions: opts.extensions ?? 0,
+      container: opts.container ?? false,
+      storage: opts.storage ?? false,
+    });
+    this.flicker = opts.flicker ?? false;
+    this.blockedId = null;
+    this.flickerAt = 30 + Math.floor(Math.random() * 80);
+    this.prevDeliveredBy.clear();
+    this.prevWithdrewBy.clear();
+    this.prevUpgraded.clear();
+    this.idleStreak.clear();
+    this.prevWealth = this.worldWealth();
+    return this.stateOf(this.world.creeps[0]);
+  }
+
+  private applyFlicker() {
+    // Once the swarm is big enough, crowding is real and the artificial
+    // stand-in retires (Dennis called this: "the creeps will block the
+    // sources themselves"). No creeps (all died) -> nothing to pressure.
+    if (!this.flicker || this.world.creeps.length > 2 || this.world.creeps.length === 0) return;
+    if (this.world.tick < this.flickerAt) return;
+    if (this.blockedId) {
+      const st = this.world.sourceEnergy.get(this.blockedId);
+      if (st) st.blocked = false;
+      this.blockedId = null;
+      this.flickerAt = this.world.tick + 40 + Math.floor(Math.random() * 120);
+    } else {
+      const c = this.world.creeps[0];
+      let best: string | null = null;
+      let bestD = Infinity;
+      for (const s of this.world.room.sources) {
+        const d = Math.max(Math.abs(c.x - s.x), Math.abs(c.y - s.y));
+        if (d < bestD) { bestD = d; best = s.id; }
+      }
+      if (best) {
+        this.world.sourceEnergy.get(best)!.blocked = true;
+        this.blockedId = best;
+      }
+      this.flickerAt = this.world.tick + 30 + Math.floor(Math.random() * 90);
+    }
+  }
+
+  private sinkFree(): boolean {
+    for (const s of this.world.room.structures) {
+      if (WEALTH_WEIGHTS[s.type] === undefined) continue; // all deliverable types
+      const st = this.world.structureEnergy.get(s.id);
+      if (st && st.capacity - st.energy > 0) return true;
+    }
+    return false;
+  }
+
+  private storedEnergyAvailable(): boolean {
+    for (const s of this.world.room.structures) {
+      if (s.type !== "spawn" && s.type !== "extension" &&
+          s.type !== "container" && s.type !== "storage") continue;
+      if ((this.world.structureEnergy.get(s.id)?.energy ?? 0) > 0) return true;
+    }
+    return false;
+  }
+
+  stateOf(creep: SimCreep, roleOverride?: CreepRole): number {
+    const role = roleOverride ?? creep.role;
+    const ctrl = this.world.room.controller;
+    const carry = creep.store === 0 ? 0 : creep.store < creep.storeCapacity ? 1 : 2;
+    // The context bit is role-specific: harvesters see "anywhere to dump",
+    // upgraders see "stored energy to take", builders see "site to build",
+    // transporters see "do the primary sinks (spawn/ext/tower) need energy".
+    const context = (role === "harvester" ? this.sinkFree()
+      : role === "upgrader" ? this.storedEnergyAvailable()
+      : role === "transporter" ? primarySinkFree(this.world)
+      : this.world.constructionSites.length > 0) ? 1 : 0;
+    // Third bit: at-controller for workers; for transporters it's "do the
+    // buffers hold energy to haul".
+    const bit3 = role === "transporter"
+      ? (buffers(this.world).some(b => b.energy > 0) ? 1 : 0)
+      : (Math.max(Math.abs(creep.x - ctrl.x), Math.abs(creep.y - ctrl.y)) <= UPGRADE_RANGE ? 1 : 0);
+    return (carry * 2 + context) * 2 + bit3;
+  }
+
+  spawnerState(): number {
+    const spawn = this.world.room.structures.find(s => s.type === "spawn");
+    const energy = spawn ? this.world.structureEnergy.get(spawn.id)?.energy ?? 0 : 0;
+    const cheapest = Math.min(...BODY_MENU.map(b => b.cost));
+    const priciest = Math.max(...BODY_MENU.map(b => b.cost));
+    const afford = this.world.spawning || energy < cheapest ? 0
+      : energy < priciest ? 1
+      : 2;
+    const late = this.world.tick * 2 > this.maxTicks ? 1 : 0;
+    const h = Math.min(this.world.creeps.filter(c => c.role === "harvester").length, MAX_HARV_BUCKET);
+    const u = Math.min(this.world.creeps.filter(c => c.role === "upgrader").length, MAX_UPG_BUCKET);
+    const b = Math.min(this.world.creeps.filter(c => c.role === "builder").length, MAX_BLD_BUCKET);
+    const site = this.world.constructionSites.length > 0 ? 1 : 0;
+    return ((((h * (MAX_UPG_BUCKET + 1) + u) * (MAX_BLD_BUCKET + 1) + b) * 3 + afford) * 2 + late) * 2 + site;
+  }
+
+
+  trySpawn(buildIdx: number, role: CreepRole): boolean {
+    // Hard rule (Dennis, 2026-07-12): builders exist only when there is
+    // something to build. No sites -> the order simply fails.
+    if (role === "builder" && this.world.constructionSites.length === 0) return false;
+    return trySpawnCreep(this.world, buildIdx, role);
+  }
+
+  // Wealth baseline for the governor's delta reward.
+  private prevWealth = 0;
+
+  // One world tick: every creep executes its assigned macro. Returns each
+  // creep's individually-attributed reward plus the spawner's global reward
+  // (everyone's income minus creeps bought this tick).
+  stepAll(actions: Map<string, number>): {
+    rewards: Map<string, number>;
+    globalReward: number;
+    done: boolean;
+  } {
+    this.applyFlicker();
+
+    // Snapshot pre-step position/store to detect do-nothing ticks.
+    const before = new Map<string, { x: number; y: number; store: number }>();
+    for (const c of this.world.creeps) before.set(c.id, { x: c.x, y: c.y, store: c.store });
+
+    const intents = new Map<string, CreepIntent>();
+    for (const c of this.world.creeps) {
+      const a = actions.get(c.id);
+      if (a === undefined) continue;
+      intents.set(c.id, macroIntent(this.world, c, vocabFor(c.role)[a]));
+    }
+    stepWorld(this.world, intents);
+
+    // Per-creep rewards: each creep's actions valued in wealth terms.
+    // Depositing energy earns the tier's weight; withdrawing pays it back
+    // symmetrically; converting energy into structures or controller
+    // progress earns those weights. Moving energy around nets zero.
+    const rewards = new Map<string, number>();
+    for (const c of this.world.creeps) {
+      const prevBy = this.prevDeliveredBy.get(c.id) ?? {};
+      const prevWd = this.prevWithdrewBy.get(c.id) ?? {};
+      let earned = 0;
+      for (const [type, total] of Object.entries(c.deliveredBy)) {
+        const delta = total - (prevBy[type] ?? 0);
+        earned += delta * (type === "construction" ? CONSTRUCTION_WEIGHT
+                                                   : WEALTH_WEIGHTS[type] ?? 0);
+      }
+      for (const [type, total] of Object.entries(c.withdrewBy)) {
+        earned -= (total - (prevWd[type] ?? 0)) * (WEALTH_WEIGHTS[type] ?? 0);
+      }
+      earned += (c.upgraded - (this.prevUpgraded.get(c.id) ?? 0)) * CONTROLLER_WEIGHT;
+      this.prevDeliveredBy.set(c.id, { ...c.deliveredBy });
+      this.prevWithdrewBy.set(c.id, { ...c.withdrewBy });
+      this.prevUpgraded.set(c.id, c.upgraded);
+
+      const b = before.get(c.id);
+      const idle = b !== undefined && b.x === c.x && b.y === c.y && b.store === c.store;
+      const streak = idle ? (this.idleStreak.get(c.id) ?? 0) + 1 : 0;
+      this.idleStreak.set(c.id, streak);
+
+      rewards.set(c.id,
+        earned - TICK_PENALTY - (streak > IDLE_GRACE ? IDLE_PENALTY : 0));
+    }
+
+    // The governor's reward is the change in COLONY NET WORTH. Spawning is
+    // wealth-neutral at purchase (spawn energy becomes creep asset value);
+    // creeps then depreciate to zero over their lifespan, so a creep pays
+    // for itself only by out-earning its own depreciation. No upkeep knob,
+    // no settlement bookkeeping — the accounting does it all.
+    const wealthNow = this.worldWealth();
+    const globalReward = wealthNow - this.prevWealth;
+    this.prevWealth = wealthNow;
+
+    const done = this.world.tick >= this.maxTicks;
+    return { rewards, globalReward, done };
+  }
+
+  worldWealth(): number {
+    let w = 0;
+    for (const s of this.world.room.structures) {
+      const weight = WEALTH_WEIGHTS[s.type];
+      if (weight === undefined) continue;
+      w += weight * (this.world.structureEnergy.get(s.id)?.energy ?? 0);
+    }
+    // Energy embodied in the base itself (built structures + all sites'
+    // funded progress) and in controller progress.
+    w += CONSTRUCTION_WEIGHT * this.world.builtValue;
+    for (const site of this.world.constructionSites) {
+      w += CONSTRUCTION_WEIGHT * site.progress;
+    }
+    w += CONTROLLER_WEIGHT * this.world.energyUpgraded;
+    // Creeps as depreciating assets (and the energy they carry, at par with
+    // the lowest tier so hoarding in creeps never beats banking).
+    for (const c of this.world.creeps) {
+      w += creepValue(c) + WEALTH_WEIGHTS.storage * c.store;
+    }
+    return w;
+  }
+}
