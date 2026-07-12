@@ -5,17 +5,67 @@ export type RoomExport = {
   time: number;
   terrain: string; // length should be 2500 (50*50)
   sources: { id: string; x: number; y: number; energyCapacity: number }[];
-  controller: { id: string; x: number; y: number; level: number };
+  controller: { id: string; x: number; y: number; level: number; progress?: number };
   structures: { id: string; type: string; x: number; y: number; hits: number }[];
   exits?: Record<string, string>;
+  // Optional live snapshot: the room's dynamic state at capture time. When
+  // present, loadWorld boots an exact duplicate of the room as it stood.
+  state?: {
+    structures: Record<string, number>; // structure id -> stored energy
+    creeps: {
+      name: string;
+      role: CreepRole;
+      x: number;
+      y: number;
+      body: BodySpec;
+      store: number;
+      ttl: number;
+      fatigue?: number;
+      mine?: boolean; // false = someone else's creep (hostiles: future work)
+    }[];
+    // The USER's construction sites on the real server (any number).
+    sites?: { type: string; x: number; y: number; progress: number; progressTotal?: number }[];
+  };
 };
+
+export type SimSite = { id: string; type: string; x: number; y: number; progress: number; cost: number };
+
+export type CreepState = "harvesting" | "delivering" | "withdrawing" | "upgrading" | "building";
+
+export type BodySpec = { work: number; carry: number; move: number };
+
+export type CreepRole = "harvester" | "upgrader" | "builder" | "transporter";
 
 export type SimCreep = {
   id: string;
   x: number;
   y: number;
   targetId: string;
+  role: CreepRole;
+  body: BodySpec;
+  bodyCost: number;      // energy this build cost (upkeep = cost amortized over lifespan)
+  store: number;         // energy carried
+  storeCapacity: number; // 50 per CARRY part
+  ttl: number;           // ticks to live; the creep dies at 0
+  fatigue: number;       // >0 = cannot move this tick
+  stuckTicks?: number;   // consecutive ticks it wanted to move but couldn't
+  state: CreepState;
+  delivered: number;     // lifetime energy this creep transferred (for reward attribution)
+  upgraded: number;      // lifetime energy this creep spent on the controller
+  deliveredBy: Record<string, number>; // delivered split by structure type (tiered rewards)
+  withdrewBy: Record<string, number>;  // withdrawn split by structure type (tiered penalties)
 };
+
+// What a controller (scripted or trained policy) asks a creep to do this tick.
+// The sim validates and resolves these; controllers never mutate world state.
+export type CreepIntent =
+  | { type: "move"; dx: number; dy: number } // each in -1..1
+  | { type: "harvest"; sourceId: string }
+  | { type: "transfer"; structureId: string }
+  | { type: "withdraw"; structureId: string } // take energy OUT of a structure
+  | { type: "build"; siteId: string } // range 3, 5 energy -> 5 progress per WORK
+  | { type: "upgrade" } // controller, range 3, 1 energy -> 1 progress per WORK
+  | { type: "idle" };
 
 export type SimStructureState = {
   id: string;
@@ -23,11 +73,34 @@ export type SimStructureState = {
   energyCapacity: number;
 };
 
+export type SimSourceState = {
+  id: string;
+  energy: number;
+  energyCapacity: number;
+  blocked: boolean; // all harvest spots occupied (crowding, simulated)
+};
+
+export type TrainInfo = {
+  mode: "training" | "greedy";
+  episode: number;
+  episodes: number;
+  epsilon: number;
+  lastReward: number; // total reward of the last finished episode
+  creeps: number;     // current swarm size (the spawner policy's doing)
+};
+
 export type SimSnapshot = {
   tick: number;
   roomName: string;
   creeps: SimCreep[];
-  structures: SimStructureState[];   // <-- add this
+  structures: SimStructureState[];
+  sources: SimSourceState[];
+  energyDelivered: number;  // cumulative energy transferred into structures
+  energyUpgraded: number;   // cumulative energy spent on the controller
+  controllerProgress: number; // progress toward the NEXT controller level
+  controllerLevel: number;
+  // All active construction projects (builders work the nearest).
+  sites?: SimSite[];
+  spawnBusy?: boolean;      // a creep is currently being spawned
+  trainInfo?: TrainInfo;    // present when the server is running a training run
 };
-
-

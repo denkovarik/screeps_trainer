@@ -1,9 +1,68 @@
 import fs from "node:fs";
-import type { RoomExport, SimCreep, SimSnapshot } from "../shared.js";
-import { bfsDistanceField, stepToward } from "./path.js";
+import type { BodySpec, CreepIntent, CreepRole, RoomExport, SimCreep, SimSite, SimSnapshot } from "../shared.js";
+import { idx, inBounds } from "./path.js";
 
 const W = 50;
 const H = 50;
+
+// Game-rule constants for a [WORK, CARRY, MOVE] creep at RCL1 scale.
+// Values match the real Screeps engine so metrics stay comparable.
+export const HARVEST_PER_TICK = 2;   // per WORK part
+export const CARRY_CAPACITY = 50;    // per CARRY part
+export const SOURCE_REGEN_TICKS = 300;
+export const UPGRADE_PER_TICK = 1;   // energy -> controller progress, per WORK part
+export const UPGRADE_RANGE = 3;
+export const BUILD_POWER = 5;        // energy -> site progress per WORK part per tick
+export const BUILD_RANGE = 3;
+export const CREEP_LIFESPAN = 1500;  // ticks; the real game's creep TTL
+export const SPAWN_TICKS_PER_PART = 3;
+
+// The real game's controller progression: energy needed to go from level
+// N to N+1 (index by current level; level 8 is max).
+export const RCL_PROGRESS: Record<number, number> = {
+  1: 200, 2: 45_000, 3: 135_000, 4: 405_000,
+  5: 1_215_000, 6: 3_645_000, 7: 10_935_000,
+};
+
+// The real game's structure availability per controller level (the subset
+// the trainer models). CONTROLLER_STRUCTURES from the engine.
+export const RCL_LIMITS: Record<string, number[]> = {
+  //          RCL:      1  2   3   4   5   6   7   8
+  spawn:     [/*L1*/ 1, 1,  1,  1,  1,  1,  2,  3],
+  extension: [       0, 5, 10, 20, 30, 40, 50, 60],
+  container: [       5, 5,  5,  5,  5,  5,  5,  5],
+  tower:     [       0, 0,  1,  1,  2,  2,  3,  6],
+  storage:   [       0, 0,  0,  1,  1,  1,  1,  1],
+};
+
+// Real construction costs (energy). Filling a site with this much energy
+// completes it — a simplification of builder creeps, with identical
+// economics: the colony pays the same price in hauled energy.
+export const BUILD_COSTS: Record<string, number> = {
+  extension: 3000,
+  container: 5000,
+  tower: 5000,
+  storage: 30_000,
+};
+
+
+// The spawn menu: the builds the spawner policy can order (all within the
+// RCL1 spawn's 300-energy cap). Which build — and how many of it — is
+// optimal is the spawner's problem, not ours. Part costs are the real
+// game's: WORK 100, CARRY 50, MOVE 50.
+export const BODY_MENU: { name: string; body: BodySpec; cost: number }[] = [
+  { name: "WCM",   body: { work: 1, carry: 1, move: 1 }, cost: 200 },
+  { name: "WWCM",  body: { work: 2, carry: 1, move: 1 }, cost: 300 },
+  { name: "WCCMM", body: { work: 1, carry: 2, move: 2 }, cost: 300 },
+  { name: "CCMM",  body: { work: 0, carry: 2, move: 2 }, cost: 200 }, // pure hauler
+];
+
+export function bodyParts(b: BodySpec): number {
+  return b.work + b.carry + b.move;
+}
+
+// Structures a creep can stand on; everything else is an obstacle.
+const WALKABLE_STRUCTURES = new Set(["road", "container", "rampart"]);
 
 function decodeTerrain(terrainStr: string): Uint8Array {
   if (terrainStr.length !== W * H) {
@@ -30,25 +89,140 @@ function defaultEnergyCapacity(type: string): number {
   }
 }
 
+export type SourceState = {
+  energy: number;
+  capacity: number;
+  regenAt: number | null; // tick at which energy refills; null while untouched/full
+  // "Blocked" stands in for crowding: on a real server a source has a few
+  // walkable harvest spots and other creeps can occupy them all. Harvesting
+  // a blocked source yields nothing; controllers should route elsewhere.
+  blocked: boolean;
+};
+
 export type World = {
   room: RoomExport;
   terrain: Uint8Array;
+  // Walkability grid: terrain with obstacle structures and sources stamped
+  // as walls (value 1). This is what pathfinding and movement consult.
+  nav: Uint8Array;
   tick: number;
   creeps: SimCreep[];
 
-  // cached distance field for current target (MVP: single creep)
-  distField: Int32Array | null;
-  targetPos: { x: number; y: number; id: string } | null;
-
-  // per-structure dynamic state (energy + capacity)
   structureEnergy: Map<string, { energy: number; capacity: number }>;
+  sourceEnergy: Map<string, SourceState>;
+  energyDelivered: number;
+  energyUpgraded: number;
+  controllerLevel: number;
+  controllerProgress: number; // toward the NEXT level (real thresholds)
+  // Active construction projects (builders work the nearest one).
+  constructionSites: SimSite[];
+  siteSeq: number;
+  builtValue: number; // cumulative energy embodied in structures completed this episode
+  spawning: { readyAt: number; buildIdx: number; role: CreepRole } | null; // one job at a time
+  creepSeq: number;                     // id counter for spawned creeps
 };
 
-export function loadWorld(roomExportPath: string): World {
+// Start a spawn job: costs the build's price from the spawn's store, takes
+// 3 ticks per part, then the creep pops onto a free tile next to the spawn.
+// Returns false (and changes nothing) if busy or unaffordable.
+export function trySpawnCreep(world: World, buildIdx = 0, role: CreepRole = "harvester"): boolean {
+  const build = BODY_MENU[buildIdx];
+  const spawn = world.room.structures.find(s => s.type === "spawn");
+  if (!build || !spawn || world.spawning) return false;
+  const st = world.structureEnergy.get(spawn.id);
+  if (!st || st.energy < build.cost) return false;
+  st.energy -= build.cost;
+  world.spawning = {
+    readyAt: world.tick + SPAWN_TICKS_PER_PART * bodyParts(build.body),
+    buildIdx,
+    role,
+  };
+  return true;
+}
+
+function chebyshev(ax: number, ay: number, bx: number, by: number): number {
+  return Math.max(Math.abs(ax - bx), Math.abs(ay - by));
+}
+
+export type LoadOptions = {
+  // Rooms with no extensions (e.g. a fresh RCL1 private-server room) give the
+  // harvester nothing to do if the spawn starts full; training episodes also
+  // want an empty sink to fill. Default matches the real game: spawn full.
+  spawnStartsFull?: boolean;
+  // How many harvester creeps to field (default 1). They spawn on distinct
+  // walkable tiles near the spawn and physically exclude each other.
+  creepCount?: number;
+  // Synthetic base growth for curriculum training: rooms captured at RCL1
+  // have no extensions/container/storage, so these are placed near the spawn
+  // (empty, so they're real delivery targets with the standard priority).
+  extensions?: number;
+  container?: boolean;
+  storage?: boolean;
+};
+
+// Tiles at chebyshev distance [minD, maxD] from (cx,cy) that are walkable on
+// `nav`, nearest-first. Used to place synthetic structures and creeps.
+function ringSpots(nav: Uint8Array, cx: number, cy: number, minD: number, maxD: number) {
+  const spots: { x: number; y: number; d: number }[] = [];
+  for (let d = minD; d <= maxD; d++) {
+    for (let y = cy - d; y <= cy + d; y++) {
+      for (let x = cx - d; x <= cx + d; x++) {
+        if (Math.max(Math.abs(x - cx), Math.abs(y - cy)) !== d) continue;
+        if (!inBounds(x, y) || nav[idx(x, y)] === 1) continue;
+        spots.push({ x, y, d });
+      }
+    }
+  }
+  return spots;
+}
+
+export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World {
+  const spawnStartsFull = opts.spawnStartsFull ?? true;
+  const creepCount = Math.max(1, opts.creepCount ?? 1);
   const raw = fs.readFileSync(roomExportPath, "utf8").trim();
   const room = JSON.parse(raw) as RoomExport;
 
   const terrain = decodeTerrain(room.terrain);
+
+  const nav = terrain.slice();
+  for (const st of room.structures) {
+    if (!WALKABLE_STRUCTURES.has(st.type)) nav[idx(st.x, st.y)] = 1;
+  }
+  for (const src of room.sources) nav[idx(src.x, src.y)] = 1;
+  nav[idx(room.controller.x, room.controller.y)] = 1;
+
+  // Synthetic base growth: place requested extensions/container/storage on a
+  // ring around the spawn (distance 2-4; the d=1 ring stays clear so creep
+  // traffic can always reach the spawn). Blocking structures stamp nav.
+  const spawnSt = room.structures.find(st => st.type === "spawn");
+  if (spawnSt && (opts.extensions || opts.container || opts.storage)) {
+    // Blocking synthetics go on ONE checkerboard color only: with 8-way
+    // movement, same-parity blockers can never enclose a tile, so every
+    // structure (and everything behind it) stays reachable.
+    const parity = (spawnSt.x + spawnSt.y + 1) % 2;
+    const spots = ringSpots(nav, spawnSt.x, spawnSt.y, 2, 4)
+      .filter(s => (s.x + s.y) % 2 === parity);
+    let n = 0;
+    const take = () => spots.find(s => nav[idx(s.x, s.y)] !== 1);
+    for (let i = 0; i < (opts.extensions ?? 0); i++) {
+      const s = take();
+      if (!s) break;
+      nav[idx(s.x, s.y)] = 1;
+      room.structures.push({ id: `syn-ext-${++n}`, type: "extension", x: s.x, y: s.y, hits: 0 });
+    }
+    if (opts.container) {
+      const s = take();
+      if (s) room.structures.push({ id: "syn-container", type: "container", x: s.x, y: s.y, hits: 0 });
+      // containers are walkable: no nav stamp
+    }
+    if (opts.storage) {
+      const s = take();
+      if (s) {
+        nav[idx(s.x, s.y)] = 1;
+        room.structures.push({ id: "syn-storage", type: "storage", x: s.x, y: s.y, hits: 0 });
+      }
+    }
+  }
 
   // Init structure energy state (server-authoritative)
   const structureEnergy = new Map<string, { energy: number; capacity: number }>();
@@ -56,90 +230,387 @@ export function loadWorld(roomExportPath: string): World {
     const cap = defaultEnergyCapacity(st.type);
 
     // Start-of-world rule:
-    // - spawn starts full
+    // - spawn starts full (unless opts say otherwise)
     // - everything else starts empty (even if it has capacity)
-    const startEnergy = st.type === "spawn" ? cap : 0;
+    const startEnergy = st.type === "spawn" && spawnStartsFull ? cap : 0;
 
     structureEnergy.set(st.id, { energy: startEnergy, capacity: cap });
-}
+  }
 
-  // Spawn creep near spawn/controller; your start is currently fixed
-  const startX = 32;
-  const startY = 38;
+  const sourceEnergy = new Map<string, SourceState>();
+  for (const src of room.sources) {
+    sourceEnergy.set(src.id, { energy: src.energyCapacity, capacity: src.energyCapacity, regenAt: null, blocked: false });
+  }
 
-  const target = room.sources[0];
-  const creep: SimCreep = {
-    id: "creep1",
-    x: startX,
-    y: startY,
-    targetId: target?.id ?? "none"
-  };
+  const spawn = room.structures.find(st => st.type === "spawn");
+
+  let creeps: SimCreep[];
+  if (room.state) {
+    // Live snapshot: reproduce the captured creeps exactly (position, body,
+    // carry, REAL remaining lifespan, fatigue, role from the creep's name)
+    // and overwrite structure energy with the captured values. Creeps owned
+    // by someone else are skipped until hostiles are modeled.
+    creeps = room.state.creeps.filter(c => c.mine !== false).map(c => {
+      const cost = c.body.work * 100 + c.body.carry * 50 + c.body.move * 50;
+      return {
+        id: c.name,
+        x: c.x,
+        y: c.y,
+        targetId: "none",
+        role: c.role,
+        body: { ...c.body },
+        bodyCost: cost,
+        store: c.store,
+        storeCapacity: CARRY_CAPACITY * Math.max(1, c.body.carry),
+        ttl: c.ttl,
+        fatigue: c.fatigue ?? 0,
+        state: "harvesting" as const,
+        delivered: 0,
+        upgraded: 0,
+        deliveredBy: {},
+        withdrewBy: {}
+      };
+    });
+    for (const [id, energy] of Object.entries(room.state.structures)) {
+      const st = structureEnergy.get(id);
+      if (st) st.energy = Math.min(energy, st.capacity);
+    }
+  } else {
+    const creepSpots = spawn
+      ? ringSpots(nav, spawn.x, spawn.y, 1, 5).slice(0, creepCount)
+      : [{ x: 25, y: 25, d: 0 }];
+    if (creepSpots.length < creepCount) {
+      throw new Error(`only ${creepSpots.length} walkable tiles near spawn for ${creepCount} creeps`);
+    }
+    const starterBuild = BODY_MENU[0];
+    creeps = creepSpots.map((s, i) => ({
+      id: `creep${i + 1}`,
+      x: s.x,
+      y: s.y,
+      targetId: "none",
+      role: "harvester" as CreepRole,
+      body: { ...starterBuild.body },
+      bodyCost: starterBuild.cost,
+      store: 0,
+      storeCapacity: CARRY_CAPACITY * starterBuild.body.carry,
+      ttl: CREEP_LIFESPAN,
+      fatigue: 0,
+      state: "harvesting",
+      delivered: 0,
+      upgraded: 0,
+      deliveredBy: {},
+      withdrewBy: {}
+    }));
+  }
 
   const world: World = {
     room,
     terrain,
+    nav,
     tick: 0,
-    creeps: [creep],
-    distField: null,
-    targetPos: target ? { x: target.x, y: target.y, id: target.id } : null,
-    structureEnergy
+    creeps,
+    structureEnergy,
+    sourceEnergy,
+    energyDelivered: 0,
+    energyUpgraded: 0,
+    controllerLevel: room.controller.level ?? 1,
+    controllerProgress: room.controller.progress ?? 0,
+    constructionSites: [],
+    siteSeq: 0,
+    builtValue: 0,
+    spawning: null,
+    creepSeq: creeps.length
   };
 
-  if (world.targetPos) {
-    world.distField = bfsDistanceField(world.terrain, world.targetPos.x, world.targetPos.y);
+  // Construction sites the USER placed on the real server ride in with the
+  // live snapshot — the only way sites ever exist in training.
+  for (const liveSite of room.state?.sites ?? []) {
+    if (!BUILD_COSTS[liveSite.type]) continue;
+    world.constructionSites.push({
+      id: `site-live-${++world.siteSeq}`,
+      type: liveSite.type,
+      x: liveSite.x,
+      y: liveSite.y,
+      progress: liveSite.progress ?? 0,
+      cost: liveSite.progressTotal ?? BUILD_COSTS[liveSite.type],
+    });
   }
 
   return world;
 }
 
-export function stepWorld(world: World): SimSnapshot {
+// A USER build order: place a construction site of `type` at (x,y).
+// Validates the real constraints — RCL structure limits, walkable ground,
+// nothing already there, one project at a time.
+export function placeSite(world: World, type: string, x: number, y: number): boolean {
+  const cost = BUILD_COSTS[type];
+  if (!cost || !inBounds(x, y)) return false;
+  const level = Math.min(world.controllerLevel, 8);
+  const limit = RCL_LIMITS[type]?.[level - 1] ?? 0;
+  const count = world.room.structures.filter(s => s.type === type).length +
+    world.constructionSites.filter(s => s.type === type).length;
+  if (count >= limit) return false;
+  if (world.nav[idx(x, y)] === 1) return false;
+  if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
+  if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
+  world.constructionSites.push({
+    id: `site-${++world.siteSeq}`,
+    type, x, y,
+    progress: 0,
+    cost,
+  });
+  return true;
+}
+
+
+// Advance the world one tick, applying at most one intent per creep.
+// Controllers (scripted or trained) decide; only this function mutates.
+export function stepWorld(world: World, intents: Map<string, CreepIntent> = new Map()): SimSnapshot {
   world.tick++;
 
-  const creep = world.creeps[0];
-  if (creep && world.targetPos && world.distField) {
-    // If creep reached target, switch target to other source (if any)
-    if (creep.x === world.targetPos.x && creep.y === world.targetPos.y) {
-      const other = world.room.sources.find(s => s.id !== world.targetPos!.id);
-      if (other) {
-        world.targetPos = { x: other.x, y: other.y, id: other.id };
-        creep.targetId = other.id;
-        world.distField = bfsDistanceField(world.terrain, other.x, other.y);
-      }
-    } else {
-      const next = stepToward(world.terrain, world.distField, creep.x, creep.y);
-      creep.x = next.x;
-      creep.y = next.y;
+  // Source regeneration: a source refills to capacity SOURCE_REGEN_TICKS
+  // after it first drops below full.
+  for (const src of world.sourceEnergy.values()) {
+    if (src.energy < src.capacity && src.regenAt === null) {
+      src.regenAt = world.tick + SOURCE_REGEN_TICKS;
+    }
+    if (src.regenAt !== null && world.tick >= src.regenAt) {
+      src.energy = src.capacity;
+      src.regenAt = null;
     }
   }
 
-  // =========================================================
-  // DEBUG: Print extension energy every N ticks (Option A)
-  // =========================================================
-  //const DEBUG_EVERY_N_TICKS = 20;
+  // Lifespans: creeps age every tick and die at 0 (any carried energy is
+  // lost with them, like an unattended real-game death).
+  world.creeps = world.creeps.filter(c => --c.ttl > 0);
 
-  //if (world.tick % DEBUG_EVERY_N_TICKS === 0) {
-  //  const exts = world.room.structures.filter(s => s.type === "extension");
-  //
-  //  const rows = exts.map((st) => {
-  //    const se = world.structureEnergy.get(st.id);
-  //    return {
-  //      id: st.id.slice(-6),     // shorter for readability
-  //      x: st.x,
-  //      y: st.y,
-  //      energy: se?.energy ?? 0,
-  //      cap: se?.capacity ?? 0
-  //    };
-  //  });
-  //
-  //  console.log(`\n[tick ${world.tick}] extension energy (${rows.length})`);
-  //  console.table(rows);
-  //
-  //  // Optional quick summary too:
-  //  const totalEnergy = rows.reduce((acc, r) => acc + (typeof r.energy === "number" ? r.energy : 0), 0);
-  //  const totalCap = rows.reduce((acc, r) => acc + (typeof r.cap === "number" ? r.cap : 0), 0);
-  //  console.log(`[tick ${world.tick}] extensions total: ${totalEnergy}/${totalCap}`);
-  //}
 
+
+  // Finish a spawn job: the new creep appears on a free tile next to the
+  // spawn (waits a tick if the whole ring is momentarily crowded).
+  if (world.spawning && world.tick >= world.spawning.readyAt) {
+    const spawn = world.room.structures.find(s => s.type === "spawn");
+    const build = BODY_MENU[world.spawning.buildIdx];
+    if (spawn && build) {
+      const spot = ringSpots(world.nav, spawn.x, spawn.y, 1, 2)
+        .find(s => !world.creeps.some(c => c.x === s.x && c.y === s.y));
+      if (spot) {
+        world.creeps.push({
+          id: `creep${++world.creepSeq}`,
+          x: spot.x,
+          y: spot.y,
+          targetId: "none",
+          role: world.spawning.role,
+          body: { ...build.body },
+          bodyCost: build.cost,
+          store: 0,
+          storeCapacity: CARRY_CAPACITY * build.body.carry,
+          ttl: CREEP_LIFESPAN,
+          fatigue: 0,
+          state: "harvesting",
+          delivered: 0,
+          upgraded: 0,
+          deliveredBy: {},
+          withdrewBy: {}
+        });
+        world.spawning = null;
+      }
+    } else {
+      world.spawning = null;
+    }
+  }
+
+  // Movement phase: creeps occupy tiles exclusively, but moves resolve
+  // SIMULTANEOUSLY like the real engine — a creep may enter a tile being
+  // vacated this same tick (chains), and two creeps moving into each
+  // other's tiles swap. Without the swap rule, two creeps meeting head-on
+  // in a 1-wide corridor deadlock forever (we watched whole episodes
+  // flatline on exactly that).
+  type Move = { creep: (typeof world.creeps)[number]; nx: number; ny: number };
+  const moves: Move[] = [];
+  for (const creep of world.creeps) {
+    const intent = intents.get(creep.id);
+    if (!intent || intent.type !== "move") continue;
+    if (creep.fatigue > 0) continue; // still recovering from the last step
+    const nx = creep.x + Math.max(-1, Math.min(1, intent.dx));
+    const ny = creep.y + Math.max(-1, Math.min(1, intent.dy));
+    if (inBounds(nx, ny) && world.nav[idx(nx, ny)] !== 1) moves.push({ creep, nx, ny });
+  }
+
+  const pos = new Map<number, (typeof world.creeps)[number]>();
+  for (const c of world.creeps) pos.set(idx(c.x, c.y), c);
+
+  // Fatigue on a successful step: 2 per WORK part, plus 2 per CARRY part
+  // when loaded (empty CARRYs are weightless, like the real game). MOVE
+  // parts recover 2/tick each, applied at end of tick — so a body with
+  // MOVEs matching its working parts runs at full speed.
+  const stepFatigue = (c: SimCreep) =>
+    2 * (c.body.work + (c.store > 0 ? c.body.carry : 0));
+
+  // Vacancy chains: keep executing any move whose target tile is free.
+  const pending = new Set(moves);
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const m of pending) {
+      const ti = idx(m.nx, m.ny);
+      if (pos.has(ti)) continue;
+      pos.delete(idx(m.creep.x, m.creep.y));
+      pos.set(ti, m.creep);
+      m.creep.x = m.nx;
+      m.creep.y = m.ny;
+      m.creep.fatigue += stepFatigue(m.creep);
+      pending.delete(m);
+      progressed = true;
+    }
+  }
+
+  // Mutual swaps among whatever remains blocked.
+  for (const m of pending) {
+    const other = pos.get(idx(m.nx, m.ny));
+    if (!other || other === m.creep) continue;
+    const om = [...pending].find(p =>
+      p.creep === other && p.nx === m.creep.x && p.ny === m.creep.y);
+    if (!om) continue;
+    pos.set(idx(m.creep.x, m.creep.y), other);
+    pos.set(idx(other.x, other.y), m.creep);
+    const [ax, ay] = [m.creep.x, m.creep.y];
+    m.creep.x = other.x; m.creep.y = other.y;
+    other.x = ax; other.y = ay;
+    m.creep.fatigue += stepFatigue(m.creep);
+    other.fatigue += stepFatigue(other);
+    pending.delete(m);
+    pending.delete(om);
+  }
+
+  // Stuck accounting: creeps that submitted a move and went nowhere are
+  // stuck (fatigued creeps never submitted). Everyone else resets.
+  const failed = new Set([...pending].map(m => m.creep));
+  for (const creep of world.creeps) {
+    creep.stuckTicks = failed.has(creep) ? (creep.stuckTicks ?? 0) + 1 : 0;
+  }
+
+  // Yielding: an idle creep (no move submitted) adjacent to a creep that is
+  // visibly stuck steps aside to a free tile — this is what breaks
+  // single-file jams behind a parked creep.
+  const submitted = new Set(moves.map(m => m.creep));
+  for (const creep of world.creeps) {
+    if (submitted.has(creep) || creep.fatigue > 0) continue;
+    const jammed = world.creeps.some(n => n !== creep &&
+      (n.stuckTicks ?? 0) >= 2 &&
+      Math.abs(n.x - creep.x) <= 1 && Math.abs(n.y - creep.y) <= 1);
+    if (!jammed) continue;
+    for (const [dx, dy] of [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]]) {
+      const nx = creep.x + dx, ny = creep.y + dy;
+      const ni = idx(nx, ny);
+      if (!inBounds(nx, ny) || world.nav[ni] === 1 || pos.has(ni)) continue;
+      pos.delete(idx(creep.x, creep.y));
+      pos.set(ni, creep);
+      creep.x = nx;
+      creep.y = ny;
+      creep.fatigue += stepFatigue(creep);
+      break;
+    }
+  }
+
+  // Work phase: everything that isn't movement.
+  for (const creep of world.creeps) {
+    const intent = intents.get(creep.id);
+    if (!intent || intent.type === "idle" || intent.type === "move") continue;
+
+    switch (intent.type) {
+      case "harvest": {
+        const src = world.sourceEnergy.get(intent.sourceId);
+        const pos = world.room.sources.find(s => s.id === intent.sourceId);
+        if (!src || !pos || src.blocked) break;
+        if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
+        const amount = Math.min(HARVEST_PER_TICK * creep.body.work, src.energy,
+                                creep.storeCapacity - creep.store);
+        src.energy -= amount;
+        creep.store += amount;
+        break;
+      }
+      case "build": {
+        // Real construction: a creep with WORK parts spends its carried
+        // energy into the site — 5 energy per WORK per tick, 1 progress per
+        // energy, range 3.
+        const site = world.constructionSites.find(st => st.id === intent.siteId);
+        if (!site) break;
+        if (chebyshev(creep.x, creep.y, site.x, site.y) > BUILD_RANGE) break;
+        const amount = Math.min(BUILD_POWER * creep.body.work, creep.store,
+                                site.cost - site.progress);
+        site.progress += amount;
+        creep.store -= amount;
+        creep.deliveredBy.construction = (creep.deliveredBy.construction ?? 0) + amount;
+        if (site.progress >= site.cost) {
+          world.room.structures.push({
+            id: `built-${site.id}`, type: site.type, x: site.x, y: site.y, hits: 0,
+          });
+          if (!WALKABLE_STRUCTURES.has(site.type)) world.nav[idx(site.x, site.y)] = 1;
+          world.structureEnergy.set(`built-${site.id}`, {
+            energy: 0,
+            capacity: defaultEnergyCapacity(site.type),
+          });
+          world.builtValue += site.cost;
+          world.constructionSites = world.constructionSites.filter(st => st.id !== site.id);
+        }
+        break;
+      }
+      case "transfer": {
+        const st = world.structureEnergy.get(intent.structureId);
+        const pos = world.room.structures.find(s => s.id === intent.structureId);
+        if (!st || !pos) break;
+        if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
+        const amount = Math.min(creep.store, st.capacity - st.energy);
+        st.energy += amount;
+        creep.store -= amount;
+        creep.delivered += amount;
+        creep.deliveredBy[pos.type] = (creep.deliveredBy[pos.type] ?? 0) + amount;
+        world.energyDelivered += amount;
+        break;
+      }
+      case "withdraw": {
+        const st = world.structureEnergy.get(intent.structureId);
+        const pos = world.room.structures.find(s => s.id === intent.structureId);
+        if (!st || !pos) break;
+        if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
+        const amount = Math.min(creep.storeCapacity - creep.store, st.energy);
+        st.energy -= amount;
+        creep.store += amount;
+        creep.withdrewBy[pos.type] = (creep.withdrewBy[pos.type] ?? 0) + amount;
+        break;
+      }
+      case "upgrade": {
+        const ctrl = world.room.controller;
+        if (chebyshev(creep.x, creep.y, ctrl.x, ctrl.y) > UPGRADE_RANGE) break;
+        const amount = Math.min(UPGRADE_PER_TICK * creep.body.work, creep.store);
+        creep.store -= amount;
+        creep.upgraded += amount;
+        world.controllerProgress += amount;
+        world.energyUpgraded += amount;
+        // Level up at the real thresholds; remainder carries over. New
+        // structure allowances unlock via the construction queue.
+        while (world.controllerLevel < 8 &&
+               world.controllerProgress >= RCL_PROGRESS[world.controllerLevel]) {
+          world.controllerProgress -= RCL_PROGRESS[world.controllerLevel];
+          world.controllerLevel++;
+          world.room.controller.level = world.controllerLevel;
+        }
+        break;
+      }
+    }
+  }
+
+  // MOVE parts work off fatigue at end of tick (2 per MOVE), so a step's
+  // fatigue can clear the same tick it was gained if MOVEs match the load.
+  for (const creep of world.creeps) {
+    creep.fatigue = Math.max(0, creep.fatigue - 2 * creep.body.move);
+  }
+
+  return buildSnapshot(world);
+}
+
+export function buildSnapshot(world: World): SimSnapshot {
   return {
     tick: world.tick,
     roomName: world.room.roomName,
@@ -151,7 +622,21 @@ export function stepWorld(world: World): SimSnapshot {
         energy: se?.energy ?? 0,
         energyCapacity: se?.capacity ?? 0
       };
-    })
+    }),
+    sources: world.room.sources.map(src => {
+      const se = world.sourceEnergy.get(src.id);
+      return {
+        id: src.id,
+        energy: se?.energy ?? 0,
+        energyCapacity: se?.capacity ?? 0,
+        blocked: se?.blocked ?? false
+      };
+    }),
+    energyDelivered: world.energyDelivered,
+    energyUpgraded: world.energyUpgraded,
+    controllerProgress: world.controllerProgress,
+    controllerLevel: world.controllerLevel,
+    sites: world.constructionSites.map(s => ({ ...s })),
+    spawnBusy: world.spawning !== null
   };
 }
-

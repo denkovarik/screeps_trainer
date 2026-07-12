@@ -15,3 +15,11 @@ yarn-error.log*
 # Environment
 .env
 
+
+# Trained policy tables + generated bot Q-table modules (rebuilt by
+# src/rl/train.ts and src/rl/codegen.ts; bot logic modules ARE committed)
+policies/
+bot/q.*.js
+
+# Live room snapshots (volatile; static captures in rooms/ are committed)
+rooms/*.live.json
