@@ -9,6 +9,9 @@ const canvas = document.getElementById("room") as HTMLCanvasElement;
 const ctx = canvas.getContext("2d")!;
 const statusEl = document.getElementById("status")!;
 const tickEl = document.getElementById("tick")!;
+const deliveredEl = document.getElementById("delivered")!;
+const upgradedEl = document.getElementById("upgraded")!;
+const trainEl = document.getElementById("train") as HTMLDivElement;
 const toggleBtn = document.getElementById("toggle") as HTMLButtonElement;
 
 const tileXEl = document.getElementById("tileX")!;
@@ -25,11 +28,46 @@ const structureDecayEl = document.getElementById("structureDecay")!;
 // Right panel creep section
 const creepSectionEl = document.getElementById("creepSection") as HTMLDivElement;
 const creepIdEl = document.getElementById("creepId")!;
+const creepRoleEl = document.getElementById("creepRole")!;
 const creepPosEl = document.getElementById("creepPos")!;
+const statsTableEl = document.getElementById("statsTable") as HTMLTableElement;
+const creepStateEl = document.getElementById("creepState")!;
+const creepStoreEl = document.getElementById("creepStore")!;
+const creepBodyEl = document.getElementById("creepBody")!;
+const creepTtlEl = document.getElementById("creepTtl")!;
 const creepTargetEl = document.getElementById("creepTarget")!;
 
 // Tooltip picker
 const pickTooltipEl = document.getElementById("pickTooltip") as HTMLDivElement;
+
+// Build palette: arm a structure type, click a tile to place its
+// construction site (the sim validates RCL limits and terrain).
+let armedSiteType: string | null = null;
+const buildBtns = Array.from(document.querySelectorAll<HTMLButtonElement>(".buildBtn"));
+for (const btn of buildBtns) {
+  btn.addEventListener("click", () => {
+    const type = btn.dataset.type!;
+    armedSiteType = armedSiteType === type ? null : type;
+    for (const b of buildBtns) b.classList.toggle("armed", b.dataset.type === armedSiteType);
+  });
+}
+
+// Right panel collapse (on phones the panel covers the room)
+const rightPanelEl = document.getElementById("rightPanel") as HTMLDivElement;
+const panelToggleEl = document.getElementById("panelToggle") as HTMLButtonElement;
+
+function setPanelCollapsed(collapsed: boolean) {
+  rightPanelEl.classList.toggle("collapsed", collapsed);
+  panelToggleEl.classList.toggle("collapsed", collapsed);
+  panelToggleEl.textContent = collapsed ? "❮" : "❯";
+}
+
+panelToggleEl.addEventListener("click", () => {
+  setPanelCollapsed(!rightPanelEl.classList.contains("collapsed"));
+});
+
+// Start collapsed everywhere; the ❮ arrow brings it back when wanted.
+setPanelCollapsed(true);
 
 /**
  * =========
@@ -68,6 +106,17 @@ function rebuildStructureEnergyIndex() {
   if (!snapshot) return;
   for (const s of snapshot.structures) {
     structureEnergyById.set(s.id, { energy: s.energy, cap: s.energyCapacity });
+  }
+}
+
+// Lookup: sourceId -> { energy, cap, blocked } (from simulation snapshot)
+const sourceEnergyById = new Map<string, { energy: number; cap: number; blocked: boolean }>();
+
+function rebuildSourceEnergyIndex() {
+  sourceEnergyById.clear();
+  if (!snapshot || !snapshot.sources) return;
+  for (const s of snapshot.sources) {
+    sourceEnergyById.set(s.id, { energy: s.energy, cap: s.energyCapacity, blocked: s.blocked ?? false });
   }
 }
 
@@ -183,18 +232,95 @@ function showStructurePanel(st: RoomStructure) {
   structureDecayEl.textContent = "-";
 }
 
+// Panel follows the selected creep live: each snapshot re-renders it, so you
+// can watch the store fill and the state flip in real time.
+let selectedCreepId: string | null = null;
+
 function clearCreepPanel() {
+  selectedCreepId = null;
   creepSectionEl.style.display = "none";
   creepIdEl.textContent = "-";
+  creepRoleEl.textContent = "-";
   creepPosEl.textContent = "-";
-  creepTargetEl.textContent = "-";
+  creepStateEl.textContent = "-";
+  creepStoreEl.textContent = "-";
+  creepBodyEl.textContent = "-";
+  creepTtlEl.textContent = "-";
+}
+
+function bodyLabel(b?: { work: number; carry: number; move: number }): string {
+  if (!b) return "-";
+  return "W".repeat(b.work) + "C".repeat(b.carry) + "M".repeat(b.move);
 }
 
 function showCreepPanel(c: SimSnapshot["creeps"][number]) {
+  selectedCreepId = c.id;
   creepSectionEl.style.display = "block";
   creepIdEl.textContent = c.id;
+  creepRoleEl.textContent = c.role ?? "harvester";
   creepPosEl.textContent = `(${c.x}, ${c.y})`;
-  creepTargetEl.textContent = c.targetId ?? "-";
+  creepStateEl.textContent = c.state ?? "-";
+  creepStoreEl.textContent = `${c.store ?? "?"} / ${c.storeCapacity ?? "?"}`;
+  creepBodyEl.textContent = bodyLabel(c.body);
+  creepTtlEl.textContent = c.ttl !== undefined ? String(c.ttl) : "-";
+}
+
+function refreshSelectedCreep() {
+  if (!selectedCreepId || !snapshot) return;
+  const c = snapshot.creeps.find(c => c.id === selectedCreepId);
+  if (c) showCreepPanel(c);
+}
+
+// The colony census + training details table below the map.
+function updateStatsTable() {
+  if (!snapshot) return;
+
+  // Census: creeps grouped by role, then body build.
+  const census = new Map<string, Map<string, number>>();
+  for (const c of snapshot.creeps) {
+    const role = c.role ?? "harvester";
+    const build = bodyLabel(c.body);
+    if (!census.has(role)) census.set(role, new Map());
+    const byBuild = census.get(role)!;
+    byBuild.set(build, (byBuild.get(build) ?? 0) + 1);
+  }
+
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  let html = `<tr><th>Creep census</th><th>build</th><th style="text-align:right">count</th></tr>`;
+  for (const role of ["harvester", "upgrader", "builder", "transporter"]) {
+    const byBuild = census.get(role);
+    const total = byBuild ? [...byBuild.values()].reduce((a, b) => a + b, 0) : 0;
+    html += `<tr><td><b>${esc(role)}s</b></td><td></td><td class="num"><b>${total}</b></td></tr>`;
+    if (byBuild) {
+      for (const [build, n] of [...byBuild.entries()].sort()) {
+        html += `<tr><td></td><td>${esc(build)}</td><td class="num">${n}</td></tr>`;
+      }
+    }
+  }
+
+  html += `<tr class="section"><td colspan="3">Economy</td></tr>`;
+  const rows: [string, string][] = [
+    ["tick", String(snapshot.tick)],
+    ["energy delivered", String(snapshot.energyDelivered ?? 0)],
+    ["energy upgraded", String(snapshot.energyUpgraded ?? 0)],
+    ["controller", `RCL ${snapshot.controllerLevel ?? "?"} — progress ${snapshot.controllerProgress ?? 0}`],
+    ["construction", (snapshot.sites && snapshot.sites.length > 0)
+      ? snapshot.sites.map(st => `${st.type} (${st.x},${st.y}) ${st.progress}/${st.cost}`).join(" · ")
+      : "nothing queued"],
+    ["spawn", snapshot.spawnBusy ? "spawning…" : "idle"],
+  ];
+  const ti = snapshot.trainInfo;
+  if (ti) {
+    rows.push(["training", ti.mode === "training"
+      ? `episode ${ti.episode}/${ti.episodes}, ε ${ti.epsilon.toFixed(2)}`
+      : "done — greedy policy"]);
+    rows.push(["last episode reward", String(ti.lastReward)]);
+  }
+  for (const [k, v] of rows) {
+    html += `<tr><td>${esc(k)}</td><td colspan="2" class="num">${esc(v)}</td></tr>`;
+  }
+
+  statsTableEl.innerHTML = html;
 }
 
 /**
@@ -286,7 +412,7 @@ document.addEventListener("click", (ev) => {
  * Input / UI
  * =========
  */
-function initInput(ws: WebSocket) {
+function initInput() {
   canvas.addEventListener("mousemove", (ev) => {
     hovered = mouseToTile(ev);
     updateTilePanel();
@@ -303,6 +429,16 @@ function initInput(ws: WebSocket) {
     hidePickTooltip();
 
     const t = mouseToTile(ev);
+
+    // Armed build placement takes priority over selection.
+    if (armedSiteType && t) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "placeSite", siteType: armedSiteType, x: t.x, y: t.y }));
+      }
+      armedSiteType = null;
+      for (const b of buildBtns) b.classList.remove("armed");
+      return;
+    }
 
     if (!t) {
       selected = null;
@@ -405,7 +541,7 @@ function initInput(ws: WebSocket) {
     paused = !paused;
     toggleBtn.textContent = paused ? "resume" : "pause";
 
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: paused ? "pause" : "resume" }));
     }
   };
@@ -442,11 +578,19 @@ function drawCircle(
  * Entity Drawing
  * =========
  */
-function drawCreep(px: number, py: number, energy: number, capacity: number) {
+function drawCreep(px: number, py: number, energy: number, capacity: number, scale = 1,
+                   role = "harvester") {
   const cx = px + tile / 2;
   const cy = py + tile / 2;
+  // Role colors: harvesters yellow, upgraders the controller's purple,
+  // builders construction-orange.
+  const accent = role === "upgrader" ? "#b07cc6"
+    : role === "builder" ? "#e67e22"
+    : role === "transporter" ? "#1abc9c"
+    : "#f1c40f";
+  const ringed = role !== "harvester";
 
-  const rOuter = tile * 0.5;
+  const rOuter = tile * 0.5 * scale;
 
   const rim = Math.max(3, tile * 0.3);
   const rFillMax = Math.max(0, rOuter - rim);
@@ -458,6 +602,11 @@ function drawCreep(px: number, py: number, energy: number, capacity: number) {
   ctx.arc(cx, cy, rOuter, 0, Math.PI * 2);
   ctx.fillStyle = "#000";
   ctx.fill();
+  if (ringed) {
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
 
   const rFill = rFillMax * ratio;
   if (rFill > 0.5) {
@@ -467,7 +616,7 @@ function drawCreep(px: number, py: number, energy: number, capacity: number) {
     ctx.fill();
   }
 
-  ctx.strokeStyle = "#f1c40f";
+  ctx.strokeStyle = accent;
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(cx, cy - rOuter);
@@ -735,11 +884,96 @@ function drawLink(px: number, py: number) {
   ctx.restore();
 }
 
+// Work beam: the "shooting at it" effect from the real game — a pulsing
+// energy line from the creep to its work target with bright motes streaming
+// along it (time-driven, so it animates every rAF frame even between sim
+// snapshots). Yellow for upgrading; construction blue for building.
+function drawUpgradeBeam(cx: number, cy: number, tx: number, ty: number,
+                         rgb = "241, 196, 15") {
+  const x1 = cx * tile + tile / 2;
+  const y1 = cy * tile + tile / 2;
+  const x2 = tx * tile + tile / 2;
+  const y2 = ty * tile + tile / 2;
+
+  const now = performance.now();
+  const pulse = 0.55 + 0.35 * Math.sin(now / 120);
+
+  ctx.save();
+
+  ctx.shadowColor = `rgb(${rgb})`;
+  ctx.shadowBlur = tile * 0.4;
+  ctx.strokeStyle = `rgba(${rgb}, ${pulse})`;
+  ctx.lineWidth = Math.max(1.5, tile * 0.12);
+  ctx.setLineDash([tile * 0.35, tile * 0.25]);
+  ctx.lineDashOffset = -(now / 30) % (tile * 0.6); // dashes flow toward the controller
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Motes: three bright sparks travelling creep -> target.
+  for (let i = 0; i < 3; i++) {
+    const t = ((now / 500) + i / 3) % 1;
+    const mx = x1 + (x2 - x1) * t;
+    const my = y1 + (y2 - y1) * t;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(mx, my, Math.max(1.5, tile * 0.09), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Impact glow on the target.
+  const g = 0.35 + 0.25 * Math.sin(now / 90);
+  ctx.fillStyle = `rgba(${rgb}, ${g})`;
+  ctx.beginPath();
+  ctx.arc(x2, y2, tile * 0.45, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
 /**
  * =========
  * Overlays
  * =========
  */
+
+// Exit tiles: any non-wall tile on the room's outer edge is a doorway to the
+// neighboring room (that's the actual game rule). Tint it and point an arrow
+// outward, like the exit highlights on the real Screeps map.
+function drawExitTile(tx: number, ty: number, dx: number, dy: number) {
+  const px = tx * tile;
+  const py = ty * tile;
+
+  ctx.fillStyle = "rgba(46, 204, 113, 0.22)";
+  ctx.fillRect(px, py, tile, tile);
+
+  const cx = px + tile / 2;
+  const cy = py + tile / 2;
+  const a = tile * 0.3;      // arrow length from center to tip
+  const w = tile * 0.28;     // half-width of the arrow base
+  const bx = -dy, by = dx;   // perpendicular to the outward direction
+
+  ctx.fillStyle = "#2ecc71";
+  ctx.beginPath();
+  ctx.moveTo(cx + dx * a, cy + dy * a);                          // tip (outward)
+  ctx.lineTo(cx - dx * a * 0.4 + bx * w, cy - dy * a * 0.4 + by * w);
+  ctx.lineTo(cx - dx * a * 0.4 - bx * w, cy - dy * a * 0.4 - by * w);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawExits() {
+  if (!room) return;
+  for (let i = 0; i < W; i++) {
+    if (terrainAt(room.terrain, i, 0) !== 1) drawExitTile(i, 0, 0, -1);
+    if (terrainAt(room.terrain, i, H - 1) !== 1) drawExitTile(i, H - 1, 0, 1);
+    if (terrainAt(room.terrain, 0, i) !== 1) drawExitTile(0, i, -1, 0);
+    if (terrainAt(room.terrain, W - 1, i) !== 1) drawExitTile(W - 1, i, 1, 0);
+  }
+}
+
 function drawHoverOverlay() {
   if (!hovered) return;
 
@@ -767,18 +1001,96 @@ function draw() {
     for (let x = 0; x < W; x++) {
       const v = terrainAt(room.terrain, x, y);
       if (v === 1) ctx.fillStyle = "#000000";      // natural wall
-      else if (v === 2) ctx.fillStyle = "#132b1a"; // swamp
-      else ctx.fillStyle = "#0f1724";              // plain
+      else if (v === 2) ctx.fillStyle = "#2e5540"; // swamp
+      else ctx.fillStyle = "#3a4a63";              // plain (kept well above the
+                                                   // walls' black for contrast)
       ctx.fillRect(x * tile, y * tile, tile, tile);
     }
   }
 
-  // sources
-  ctx.fillStyle = "#f1c40f";
-  for (const s of room.sources) {
+  // room exits (doorways to neighboring rooms) along the edges
+  drawExits();
+
+  // active construction sites: a translucent "ghost" of each structure
+  // being built, wrapped in a blue progress ring that sweeps as it's funded
+  for (const s of snapshot?.sites ?? []) {
+    const px = s.x * tile, py = s.y * tile;
+    const cx = px + tile / 2, cy = py + tile / 2;
+    const ratio = s.cost > 0 ? Math.min(1, s.progress / s.cost) : 0;
+
+    ctx.save();
+
+    // ghost of the finished structure
+    ctx.globalAlpha = 0.25;
+    switch (s.type) {
+      case "extension": drawExtension(px, py, 0, 50); break;
+      case "container": drawContainer(px, py, 0, 2000); break;
+      case "tower": drawTower(px, py, 0, 1000); break;
+      case "storage": drawStorage(px, py, 0, 100000); break;
+      default: drawExtension(px, py, 0, 50); break;
+    }
+    ctx.globalAlpha = 1;
+
+    // progress ring sweeping clockwise from 12 o'clock — CONSTRUCTION BLUE,
+    // deliberately distinct from energy yellow so a nearly-done site never
+    // reads as a full structure
+    const r = tile * 0.42;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+    ctx.lineWidth = Math.max(1.5, tile * 0.1);
     ctx.beginPath();
-    ctx.arc(s.x * tile + tile / 2, s.y * tile + tile / 2, tile * 0.35, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.stroke();
+    if (ratio > 0) {
+      ctx.shadowColor = "#3498db";
+      ctx.shadowBlur = tile * 0.3;
+      ctx.strokeStyle = "#3498db";
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + ratio * Math.PI * 2);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+
+    ctx.restore();
+  }
+
+  // sources: outline shows full size, filled circle shrinks as the source
+  // depletes (area proportional to remaining energy)
+  for (const s of room.sources) {
+    const cx = s.x * tile + tile / 2;
+    const cy = s.y * tile + tile / 2;
+    const rMax = tile * 0.35;
+
+    const se = sourceEnergyById.get(s.id);
+    const ratio = se && se.cap > 0 ? se.energy / se.cap : 1;
+
+    ctx.strokeStyle = "rgba(241,196,15,0.45)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rMax, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const rFill = rMax * Math.sqrt(ratio);
+    if (rFill > 0.5) {
+      ctx.fillStyle = "#f1c40f";
+      ctx.beginPath();
+      ctx.arc(cx, cy, rFill, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Blocked (crowded) source: red ring + slash, "no entry".
+    if (se?.blocked) {
+      ctx.strokeStyle = "#e74c3c";
+      ctx.lineWidth = Math.max(1.5, tile * 0.12);
+      ctx.beginPath();
+      ctx.arc(cx, cy, rMax + tile * 0.12, 0, Math.PI * 2);
+      ctx.stroke();
+      const r = rMax + tile * 0.12;
+      const d = r * Math.SQRT1_2;
+      ctx.beginPath();
+      ctx.moveTo(cx - d, cy - d);
+      ctx.lineTo(cx + d, cy + d);
+      ctx.stroke();
+    }
   }
 
   // controller
@@ -802,6 +1114,15 @@ function draw() {
     switch (st.type) {
       case "spawn":
         drawSpawn(px, py, energy, cap || 300);
+        // Pulsing white ring while a creep is being spawned.
+        if (snapshot?.spawnBusy) {
+          const pulse = 0.4 + 0.4 * Math.sin(performance.now() / 100);
+          ctx.strokeStyle = `rgba(255, 255, 255, ${pulse})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(px + tile / 2, py + tile / 2, tile * 0.55, 0, Math.PI * 2);
+          ctx.stroke();
+        }
         break;
 
       case "extension":
@@ -842,12 +1163,32 @@ function draw() {
     }
   }
 
-  // creeps
+  // creeps (real store from the sim: the yellow core grows as it fills;
+  // bigger bodies draw bigger)
   if (snapshot) {
     for (const c of snapshot.creeps) {
-      const capacity = 50;
-      const energy = 50;
-      drawCreep(c.x * tile, c.y * tile, energy, capacity);
+      // Work beams first so the creep draws on top of its own beam base.
+      if (c.state === "upgrading" && (c.store ?? 0) > 0) {
+        const dCtrl = Math.max(
+          Math.abs(c.x - room.controller.x),
+          Math.abs(c.y - room.controller.y)
+        );
+        if (dCtrl >= 1 && dCtrl <= 3) drawUpgradeBeam(c.x, c.y, room.controller.x, room.controller.y);
+      }
+      // Building: construction-blue beam to the site being worked.
+      if (c.state === "building" && (c.store ?? 0) > 0 && snapshot.sites) {
+        const site = snapshot.sites.find(st => st.id === c.targetId) ??
+          snapshot.sites.find(st =>
+            Math.max(Math.abs(c.x - st.x), Math.abs(c.y - st.y)) <= 3);
+        if (site) {
+          const d = Math.max(Math.abs(c.x - site.x), Math.abs(c.y - site.y));
+          if (d >= 1 && d <= 3) drawUpgradeBeam(c.x, c.y, site.x, site.y, "52, 152, 219");
+        }
+      }
+      const parts = c.body ? c.body.work + c.body.carry + c.body.move : 3;
+      const scale = Math.min(1.15, 0.85 + parts * 0.05);
+      drawCreep(c.x * tile, c.y * tile, c.store ?? 0, c.storeCapacity ?? 50, scale,
+                c.role ?? "harvester");
     }
   }
 
@@ -865,21 +1206,39 @@ function rafLoop() {
  * Networking
  * =========
  */
-function createWebSocket(): WebSocket {
-  const ws = new WebSocket(`ws://${location.host}/ws`);
+let ws: WebSocket | null = null;
+
+// The server's boot id from our first "room" message. If a reconnect hands us
+// a different one, the server restarted (likely with new viewer code) --
+// reload so this tab is never stale.
+let serverBootId: string | null = null;
+
+function connect() {
+  // wss when the page is served over https (e.g. through a cloudflared
+  // tunnel) -- browsers block insecure ws from a secure page.
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
 
   ws.onopen = () => {
     statusEl.textContent = "connected";
   };
 
   ws.onclose = () => {
-    statusEl.textContent = "disconnected";
+    statusEl.textContent = "disconnected — retrying…";
+    setTimeout(connect, 2000);
   };
 
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
 
     if (msg.type === "room") {
+      if (msg.bootId) {
+        if (serverBootId && msg.bootId !== serverBootId) {
+          location.reload();
+          return;
+        }
+        serverBootId = msg.bootId;
+      }
       room = msg.room as RoomExport;
       rebuildStructureIndex();
       updateTilePanel();
@@ -889,12 +1248,25 @@ function createWebSocket(): WebSocket {
     } else if (msg.type === "snap") {
       snapshot = msg.snap as SimSnapshot;
       tickEl.textContent = `tick: ${snapshot.tick}`;
+      deliveredEl.textContent = `delivered: ${snapshot.energyDelivered ?? 0}`;
+      upgradedEl.textContent = `upgraded: ${snapshot.energyUpgraded ?? 0}`;
+      const ti = snapshot.trainInfo;
+      if (ti) {
+        trainEl.style.display = "";
+        const creeps = ti.creeps !== undefined ? ` · creeps ${ti.creeps}` : "";
+        trainEl.textContent = ti.mode === "training"
+          ? `🎓 TRAINING ep ${ti.episode}/${ti.episodes} · ε ${ti.epsilon.toFixed(2)}${creeps} · last reward ${ti.lastReward}`
+          : `🏆 TRAINED — greedy policy${creeps}`;
+      } else {
+        trainEl.style.display = "none";
+      }
       rebuildStructureEnergyIndex();
+      rebuildSourceEnergyIndex();
       rebuildCreepIndex();
+      refreshSelectedCreep();
+      updateStatsTable();
     }
   };
-
-  return ws;
 }
 
 /**
@@ -903,8 +1275,8 @@ function createWebSocket(): WebSocket {
  * =========
  */
 function init() {
-  const ws = createWebSocket();
-  initInput(ws);
+  connect();
+  initInput();
   rafLoop();
 }
 

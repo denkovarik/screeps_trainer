@@ -4,7 +4,13 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 import { fileURLToPath } from "node:url";
 
-import { loadWorld, stepWorld } from "./sim/world.js";
+import fs from "node:fs";
+import type { CreepIntent } from "./shared.js";
+import { NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS } from "./rl/env.js";
+import { QLearner } from "./rl/qlearn.js";
+import { TrainingRun } from "./rl/trainer.js";
+import { harvesterIntent } from "./sim/harvester.js";
+import { buildSnapshot, loadWorld, placeSite, stepWorld } from "./sim/world.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,10 +19,75 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws" });
 
-const ROOM_EXPORT_PATH = path.resolve(process.cwd(), "roomExport.json");
+// Room exports live in rooms/ (captured from real servers by
+// Screeps-Agent's scripts/export_room.py). Pick one:
+//   npx tsx src/server.ts [rooms/W3N4.json] [--spawn-empty]
+//   npx tsx src/server.ts [rooms/W3N4.json] --train [--episodes=400] [--tps=100]
+//   npx tsx src/server.ts [rooms/W3N4.json] --policy[=policies/harvester_q.json]
+// --train runs Q-learning LIVE in the viewer (sim speed --tps, default 100
+// ticks/sec vs 20 normally), then switches to the learned greedy policy and
+// saves it to policies/harvester_q.json. That live mode is a SPECTACLE —
+// real training happens headless (src/rl/train.ts, <1s); --policy plays a
+// saved Q-table greedily, which is the decoupled train-fast/watch-later path.
+// --train --policy together continue training FROM the saved table.
+const argv = process.argv.slice(2);
+const roomArg = argv.find(a => a.endsWith(".json") && !a.startsWith("--")) ?? "rooms/W3N4.json";
+const spawnStartsFull = !argv.includes("--spawn-empty");
+const trainMode = argv.includes("--train");
+const soloMode = argv.includes("--solo"); // train the harvester alone (flicker on, no spawner)
+const freezeMode = argv.includes("--freeze"); // spawner-only training; harvester plays greedily
+const policyArg = argv.find(a => a === "--policy" || a.startsWith("--policy="));
+const episodes = parseInt(argv.find(a => a.startsWith("--episodes="))?.split("=")[1] ?? "400", 10);
+const maxTicks = parseInt(argv.find(a => a.startsWith("--ticks="))?.split("=")[1] ?? "1600", 10);
+const tps = parseInt(argv.find(a => a.startsWith("--tps="))?.split("=")[1] ?? (trainMode ? "100" : "20"), 10);
+const ROOM_EXPORT_PATH = path.resolve(process.cwd(), roomArg);
 
-// Load the room once at startup
-const world = loadWorld(ROOM_EXPORT_PATH);
+const policies: { harvester?: QLearner; upgrader?: QLearner; transporter?: QLearner } = {};
+if (policyArg) {
+  const harvPath = path.resolve(process.cwd(),
+    policyArg.includes("=") ? policyArg.split("=")[1] : "policies/harvester_q.json");
+  policies.harvester = QLearner.fromJSON(JSON.parse(fs.readFileSync(harvPath, "utf8")));
+  console.log(`loaded policy: ${harvPath}`);
+  // Companion tables load if present and shaped right (a table from an
+  // older state-space layout would silently misbehave).
+  const companions: [string, string, number, number][] = [
+    ["upgrader", path.join(path.dirname(harvPath), "upgrader_q.json"), NUM_STATES, UPGRADER_NUM_ACTIONS],
+    ["transporter", path.join(path.dirname(harvPath), "transporter_q.json"), NUM_STATES, TRANSPORTER_NUM_ACTIONS],
+  ];
+  for (const [key, file, states, actions] of companions) {
+    if (!fs.existsSync(file)) continue;
+    const q = QLearner.fromJSON(JSON.parse(fs.readFileSync(file, "utf8")));
+    if (q.numStates === states && q.numActions === actions) {
+      (policies as Record<string, QLearner>)[key] = q;
+      console.log(`loaded policy: ${file}`);
+    } else {
+      console.log(`ignoring ${file}: stale table shape`);
+    }
+  }
+}
+
+// Continuing from saved policies starts with mild exploration (0.3) instead
+// of scrambling everything back to random — keeps the learned progress.
+const run = trainMode ? new TrainingRun(ROOM_EXPORT_PATH, episodes, maxTicks, policies,
+                                        policies.harvester ? 0.3 : 1.0, soloMode, freezeMode)
+  : policies.harvester ? TrainingRun.greedy(ROOM_EXPORT_PATH, policies, maxTicks)
+  : null;
+if (run) {
+  run.onEpisodeEnd = (s) => {
+    if (s.episode % 10 === 0) {
+      console.log(`ep ${s.episode}/${episodes}  eps ${s.epsilon.toFixed(2)}  ` +
+                  `reward ${s.reward.toFixed(0)}  delivered ${s.delivered}  upgraded ${s.upgraded}`);
+    }
+  };
+}
+let policySaved = !trainMode; // only a live TRAINING run saves at the end
+
+// Scripted mode: load the room once at startup (train mode owns its world)
+const world = run ? run.env.world : loadWorld(ROOM_EXPORT_PATH, { spawnStartsFull });
+console.log(`room: ${world.room.roomName} (${roomArg})  ` +
+            (trainMode ? `TRAINING ${episodes} episodes at ${tps} ticks/sec`
+             : run ? `greedy playback of loaded policy`
+             : `scripted harvester, spawn starts ${spawnStartsFull ? "full" : "empty"}`));
 
 // Serve the web files directly from src/web in dev.
 // (For "build" you can copy these into dist later; MVP keeps it simple.)
@@ -45,43 +116,89 @@ app.get("/client.js", (_req, res) => {
 });
 
 let paused = false;
+let lastRoom = run ? run.env.world.room : null;
+let lastStructureCount = lastRoom ? lastRoom.structures.length : 0;
+
+// Changes each server restart; the client reloads itself when it reconnects
+// and sees a new one, so open tabs never show a stale build of the viewer.
+const BOOT_ID = `${process.pid}-${Date.now()}`;
 
 // WS connections
 wss.on("connection", (ws) => {
-  // Send room once
-  ws.send(JSON.stringify({ type: "room", room: world.room }));
+  // Send room once (the CURRENT world's room — training resets swap worlds)
+  const room = run ? run.env.world.room : world.room;
+  ws.send(JSON.stringify({ type: "room", room, bootId: BOOT_ID }));
 
   ws.on("message", (buf) => {
     try {
       const msg = JSON.parse(buf.toString());
       if (msg.type === "pause") paused = true;
       if (msg.type === "resume") paused = false;
+      if (msg.type === "placeSite") {
+        // The USER's build order, straight into the running world.
+        const target = run ? run.env.world : world;
+        const ok = placeSite(target, String(msg.siteType), Number(msg.x), Number(msg.y));
+        console.log(`placeSite ${msg.siteType} at (${msg.x},${msg.y}): ${ok ? "ok" : "rejected"}`);
+      }
     } catch {
       // ignore
     }
   });
 });
 
-// Main sim loop: tick fast, broadcast snapshots at a human rate
-const TICKS_PER_SECOND = 20;      // sim tick rate (increase later)
-const SNAP_EVERY_TICKS = 1;       // send every tick for now (increase later)
-let tickAccumulator = 0;
+// Main sim loop: tick at `tps`, broadcast snapshots at a human rate (20/s).
+const BROADCASTS_PER_SECOND = 20;
+const ticksPerInterval = Math.max(1, Math.round(tps / BROADCASTS_PER_SECOND));
 
 setInterval(() => {
   if (paused) return;
 
-  // You can "batch" ticks later for speed:
-  // for (let i=0; i<100; i++) stepWorld(...)
-  const snap = stepWorld(world);
-  tickAccumulator++;
-
-  if (tickAccumulator % SNAP_EVERY_TICKS === 0) {
-    const payload = JSON.stringify({ type: "snap", snap: snap });
-    for (const client of wss.clients) {
-      if (client.readyState === 1) client.send(payload);
+  let snap;
+  if (run) {
+    for (let i = 0; i < ticksPerInterval; i++) run.tick();
+    // Episode resets create a new world, and construction ADDS structures
+    // mid-episode — viewers need fresh room geometry for both.
+    if (run.env.world.room !== lastRoom ||
+        run.env.world.room.structures.length !== lastStructureCount) {
+      lastRoom = run.env.world.room;
+      lastStructureCount = lastRoom.structures.length;
+      const payload = JSON.stringify({ type: "room", room: lastRoom, bootId: BOOT_ID });
+      for (const client of wss.clients) {
+        if (client.readyState === 1) client.send(payload);
+      }
     }
+    snap = buildSnapshot(run.env.world);
+    snap.trainInfo = run.info();
+    if (run.finished && !policySaved) {
+      policySaved = true;
+      const out = path.resolve(process.cwd(), "policies/harvester_q.json");
+      if (run.solo) {
+        run.saveHarvesterPolicy(out);
+        console.log(`training finished -> greedy showcase; policy saved: ${out}`);
+      } else {
+        const outUpgrader = path.resolve(process.cwd(), "policies/upgrader_q.json");
+        const outBuilder = path.resolve(process.cwd(), "policies/builder_q.json");
+        run.savePolicies(out, outUpgrader, outBuilder);
+        console.log(`training finished -> greedy showcase; policies saved (all three)`);
+      }
+      console.log(run.policyTable());
+    }
+  } else {
+    const intents = new Map<string, CreepIntent>();
+    for (const c of world.creeps) intents.set(c.id, harvesterIntent(world, c));
+    for (let i = 0; i < ticksPerInterval - 1; i++) {
+      stepWorld(world, intents);
+      intents.clear();
+      for (const c of world.creeps) intents.set(c.id, harvesterIntent(world, c));
+    }
+    snap = stepWorld(world, intents);
   }
-}, Math.floor(1000 / TICKS_PER_SECOND));
+
+  const payload = JSON.stringify({ type: "snap", snap: snap });
+  for (const client of wss.clients) {
+    if (client.readyState === 1) client.send(payload);
+  }
+}, Math.floor(1000 / BROADCASTS_PER_SECOND));
 
 const PORT = 5173;
 server.listen(PORT, () => {

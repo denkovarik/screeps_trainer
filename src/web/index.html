@@ -7,11 +7,16 @@
   <style>
     body { margin: 0; font-family: system-ui, sans-serif; background: #0b0f14; color: #e6edf3; }
     #topbar { display:flex; gap:12px; align-items:center; padding:10px 12px; background:#111824; }
-    #canvasWrap { display:flex; justify-content:center; padding:10px; }
-    canvas { background:#0b0f14; image-rendering: pixelated; border: 1px solid #223; }
+    /* Extra top padding = a buffer strip between the header and the map;
+       the panel-toggle arrow lives there so it never covers the room. */
+    #canvasWrap { display:flex; justify-content:center; padding:60px 10px 10px; }
+    canvas { background:#0b0f14; image-rendering: pixelated; border: 1px solid #223;
+             max-width: 100%; height: auto; }
     .pill { padding:4px 8px; background:#182234; border:1px solid #223; border-radius:999px; font-size:12px; }
     button { background:#1f6feb; color:white; border:none; padding:6px 10px; border-radius:8px; cursor:pointer; }
     button:active { transform: translateY(1px); }
+    .buildBtn { background:#182234; border:1px solid #345; font-size:12px; padding:5px 8px; }
+    .buildBtn.armed { background:#e67e22; border-color:#f5b041; }
 
     /* --- Right-side fixed panel (does NOT move the canvas) --- */
     #rightPanel {
@@ -28,6 +33,64 @@
       border-left: 1px solid rgba(255,255,255,0.12);
 
       z-index: 9999;
+    }
+
+    #rightPanel.collapsed { display: none; }
+
+    /* --- Stats table below the map --- */
+    #statsWrap {
+      max-width: 820px;
+      margin: 0 auto 24px;
+      padding: 0 10px;
+    }
+    #statsTable {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      background: #111824;
+      border: 1px solid #223;
+      border-radius: 8px;
+    }
+    #statsTable th, #statsTable td {
+      padding: 6px 10px;
+      text-align: left;
+      border-bottom: 1px solid #1c2740;
+    }
+    #statsTable th {
+      color: #8fa3c0;
+      font-weight: 600;
+      background: #0e1522;
+    }
+    #statsTable td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    #statsTable tr.section td {
+      background: #0e1522;
+      color: #8fa3c0;
+      font-weight: 600;
+    }
+
+    /* Panel toggle: a slim arrow tab in the buffer strip between the header
+       and the map — below the top-bar buttons, above the room, covering
+       neither. Arrow points right (❯) = slide the panel away; points left
+       (❮) = bring it back. It rides the panel's left edge when open, and
+       hugs the screen edge when collapsed. */
+    #panelToggle {
+      position: fixed;
+      top: 54px;
+      right: 260px;
+      z-index: 10001;
+      background: #182234;
+      border: 1px solid #345;
+      border-right: none;
+      color: #e6edf3;
+      padding: 12px 7px;
+      border-radius: 10px 0 0 10px;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    #panelToggle.collapsed {
+      right: 0;
     }
 
     #rightPanel h3 {
@@ -125,12 +188,27 @@
   <div id="topbar">
     <div class="pill" id="status">disconnected</div>
     <div class="pill" id="tick">tick: -</div>
+    <div class="pill" id="delivered">delivered: -</div>
+    <div class="pill" id="upgraded">upgraded: -</div>
+    <div class="pill" id="train" style="display:none; border-color:#e67e22; color:#f5b041;"></div>
     <button id="toggle">pause</button>
+    <span style="margin-left:8px; font-size:12px; color:#8fa3c0;">build:</span>
+    <button class="buildBtn" data-type="extension">ext</button>
+    <button class="buildBtn" data-type="container">cont</button>
+    <button class="buildBtn" data-type="tower">tower</button>
+    <button class="buildBtn" data-type="storage">store</button>
   </div>
 
   <div id="canvasWrap">
     <canvas id="room" width="800" height="800"></canvas>
   </div>
+
+  <!-- Live colony stats: creep census by role/build + training details -->
+  <div id="statsWrap">
+    <table id="statsTable"></table>
+  </div>
+
+  <button id="panelToggle" title="show/hide info panel">❯</button>
 
   <!-- Fixed panel: overlays on the right; does not affect map alignment -->
   <div id="rightPanel">
@@ -155,7 +233,12 @@
     <div id="creepSection" style="display:none; margin-top:12px;">
       <h3>Creep</h3>
       <div><b>ID:</b> <span id="creepId">-</span></div>
+      <div><b>Role:</b> <span id="creepRole">-</span></div>
       <div><b>Pos:</b> <span id="creepPos">-</span></div>
+      <div><b>State:</b> <span id="creepState">-</span></div>
+      <div><b>Store:</b> <span id="creepStore">-</span></div>
+      <div><b>Body:</b> <span id="creepBody">-</span></div>
+      <div><b>TTL:</b> <span id="creepTtl">-</span></div>
       <div><b>Target:</b> <span id="creepTarget">-</span></div>
     </div>
     
