@@ -9,12 +9,12 @@
 // Each creep sees its own state and earns its own reward; crowding around
 // sources is real (creeps exclude each other), so with enough creeps the
 // congestion training comes from the swarm itself.
-import { BUILDER_ACTIONS, buffers, HARVESTER_ACTIONS, macroIntent, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import { balanceError, BUILDER_ACTIONS, buffers, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
 import {
   BODY_MENU, CREEP_LIFESPAN, loadWorld, stepWorld, trySpawnCreep,
   UPGRADE_RANGE, type World,
 } from "../sim/world.js";
-import type { CreepIntent, CreepRole, SimCreep } from "../shared.js";
+import type { BodySpec, CreepIntent, CreepRole, SimCreep } from "../shared.js";
 
 // Tiered prices per unit of energy, by where it lands (Dennis's priority
 // order, 2026-07-12): spawn pays best, then extension, container, storage,
@@ -41,6 +41,44 @@ export const TICK_PENALTY = 0.01;
 // consecutive ticks bleeds extra reward — parked creeps clog paths.
 export const IDLE_GRACE = 5;
 export const IDLE_PENALTY = 0.05;
+// Hoarding: idling WHILE HOLDING energy is worse than plain idling — that
+// energy is locked away from the rest of the colony. Give it back instead.
+export const HOARD_PENALTY = 0.1;
+// Starvation pressure (Dennis, 2026-07-12, cranked to DO-OR-DIE on his
+// call): every tick a primary sink (spawn/extension/tower) has free
+// capacity, transporters bleed hard — scaled by the WEALTH_WEIGHT of the
+// most valuable unfilled sink, so spawn/extensions (1.0/0.8) dominate the
+// tower (0.7) and everything else. At 0.15/tick an unfilled spawn wipes out
+// any other income a transporter could be chasing — keeping the spawn and
+// extensions full IS the job; the rest is what you do when that's done.
+// Charged only while there is energy they could actually move (carrying, or
+// a buffer has stock) — a starving room isn't the transporter's fault.
+export const STARVE_PENALTY = 0.15;
+// Container balance objective (Dennis, 2026-07-12, refined the same day):
+// balanceError is the mean distance of each container from its ROLE's ideal
+// fill — near-source containers LOW (miners need dump headroom; a full one
+// sends harvesters trekking), demand-side containers HIGH (upgraders refuel
+// next door). Transporters bleed in proportion, so minimizing the error is
+// their standing objective once the primaries are fed. Deliberately an
+// order below the starvation penalty.
+export const BALANCE_PENALTY = 0.05;
+// Parking shaping (Dennis, 2026-07-12): a LOITERING creep is punished every
+// tick it sits on a work tile (the clogging idle penalty below) and paid a
+// one-time bonus the moment it steps OFF the work tiles. The mirror charge
+// for stepping back on makes an oscillation net zero — parking can't be
+// farmed, only genuinely gotten out of the way.
+export const PARK_BONUS = 0.05;
+// Need-weighted containers (Dennis, 2026-07-12): energy in a container is
+// worth MORE when the container is empty — marginal value slides from 0.6
+// (empty, the container base) down to 0.4 (full, storage tier). Balancing
+// a full container into an empty one is then REAL earned wealth, and
+// overstuffing one container pays less and less.
+export const CONTAINER_NEED_SPAN = 0.2;
+// Distance discipline (Dennis, 2026-07-12: "maximize the energy they
+// transport while minimizing the distance they travel"): transporters pay
+// per tile moved. Aimless shuttling — wealth-neutral container loops —
+// now bleeds; a purposeful haul out-earns its mileage many times over.
+export const TRANSPORT_MOVE_COST = 0.05;
 
 // A creep is a depreciating asset: worth its build cost fresh, zero at
 // death. Buying one is wealth-neutral (spawn energy becomes creep value);
@@ -66,6 +104,30 @@ export function vocabFor(role: CreepRole) {
     : role === "upgrader" ? UPGRADER_ACTIONS
     : role === "transporter" ? TRANSPORTER_ACTIONS
     : BUILDER_ACTIONS;
+}
+
+// Action validity (mirrors the bot's masking): an empty creep cannot SPEND
+// energy, a full one cannot GATHER more. Without this, a policy can choose
+// physical no-ops — e.g. empty transporters picking "fill" and standing at
+// the spawn transferring nothing.
+const SPEND_ACTIONS = new Set(["deliver", "upgrade", "build", "fill", "balance"]);
+const GAIN_ACTIONS = new Set(["harvest", "withdraw", "refuel", "loadup"]);
+
+export function isValidAction(creep: SimCreep, action: string): boolean {
+  if (SPEND_ACTIONS.has(action)) return creep.store > 0;
+  if (GAIN_ACTIONS.has(action)) return creep.store < creep.storeCapacity;
+  return true;
+}
+
+// Greedy best among VALID actions only (epsilon handled by callers).
+export function bestValid(agent: { q: Float64Array; numActions: number },
+                          state: number, creep: SimCreep, vocab: readonly string[]): number {
+  let b = -1;
+  for (let a = 0; a < vocab.length; a++) {
+    if (!isValidAction(creep, vocab[a])) continue;
+    if (b === -1 || agent.q[state * agent.numActions + a] > agent.q[state * agent.numActions + b]) b = a;
+  }
+  return b === -1 ? 0 : b;
 }
 
 export function stateNames(): string[] {
@@ -149,6 +211,9 @@ export class HarvesterEnv {
   private prevUpgraded = new Map<string, number>();
   // Consecutive do-nothing ticks per creep (no move, no store change).
   private idleStreak = new Map<string, number>();
+  private prevInWay = new Map<string, boolean>();
+  private prevFillDep = new Map<string, number>();
+  private prevFillWdr = new Map<string, number>();
 
   constructor(roomPath: string, maxTicks = 800) {
     this.roomPath = roomPath;
@@ -173,6 +238,10 @@ export class HarvesterEnv {
     this.prevWithdrewBy.clear();
     this.prevUpgraded.clear();
     this.idleStreak.clear();
+    this.prevInWay.clear();
+    this.prevFillDep.clear();
+    this.prevFillWdr.clear();
+    this.spawnFailStreak = 0;
     this.prevWealth = this.worldWealth();
     return this.stateOf(this.world.creeps[0]);
   }
@@ -181,7 +250,10 @@ export class HarvesterEnv {
     // Once the swarm is big enough, crowding is real and the artificial
     // stand-in retires (Dennis called this: "the creeps will block the
     // sources themselves"). No creeps (all died) -> nothing to pressure.
-    if (!this.flicker || this.world.creeps.length > 2 || this.world.creeps.length === 0) return;
+    // Runs in every training mode, whatever the swarm size (Dennis's call —
+    // real crowding exists too, but the artificial blocks guarantee steady
+    // exposure). Only skipped when no creeps exist to pressure.
+    if (!this.flicker || this.world.creeps.length === 0) return;
     if (this.world.tick < this.flickerAt) return;
     if (this.blockedId) {
       const st = this.world.sourceEnergy.get(this.blockedId);
@@ -258,11 +330,35 @@ export class HarvesterEnv {
   }
 
 
-  trySpawn(buildIdx: number, role: CreepRole): boolean {
-    // Hard rule (Dennis, 2026-07-12): builders exist only when there is
-    // something to build. No sites -> the order simply fails.
-    if (role === "builder" && this.world.constructionSites.length === 0) return false;
-    return trySpawnCreep(this.world, buildIdx, role);
+  // Affordability fallback (Dennis, 2026-07-12 — the population-collapse
+  // fix): an evolved body is priced against TOTAL room energy, but spawning
+  // can only draw from the spawn+extensions. If an order keeps failing
+  // (banks too low), settle for the survival build after ~150 ticks instead
+  // of deadlocking the hiring ladder while the colony TTLs out.
+  private spawnFailStreak = 0;
+
+  trySpawnWithFallback(build: number | BodySpec | undefined, role: CreepRole): boolean {
+    if (this.trySpawn(build, role)) {
+      this.spawnFailStreak = 0;
+      return true;
+    }
+    this.spawnFailStreak++;
+    if (this.spawnFailStreak >= 6) { // 6 governor calls ~ 150 ticks of failing
+      const minimalIdx = role === "transporter" ? 3 : 0; // CCMM : WCM
+      if (this.trySpawn(minimalIdx, role)) {
+        this.spawnFailStreak = 0;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  trySpawn(build: number | BodySpec | undefined, role: CreepRole): boolean {
+    // Builder policy lives in the governor (Dennis, 2026-07-12): a crew
+    // while a site is open, ONE standing maintenance builder otherwise — so
+    // no builder veto here. A veto below the governor deadlocks the whole
+    // hiring ladder: the failed order just gets re-issued forever.
+    return trySpawnCreep(this.world, build ?? 0, role);
   }
 
   // Wealth baseline for the governor's delta reward.
@@ -295,6 +391,10 @@ export class HarvesterEnv {
     // symmetrically; converting energy into structures or controller
     // progress earns those weights. Moving energy around nets zero.
     const rewards = new Map<string, number>();
+    const starvedWeight = this.starvedSinkWeight();
+    const bufs = buffers(this.world);
+    const bufferStock = bufs.some(b => b.energy > 0);
+    const balanceErr = balanceError(this.world);
     for (const c of this.world.creeps) {
       const prevBy = this.prevDeliveredBy.get(c.id) ?? {};
       const prevWd = this.prevWithdrewBy.get(c.id) ?? {};
@@ -307,18 +407,50 @@ export class HarvesterEnv {
       for (const [type, total] of Object.entries(c.withdrewBy)) {
         earned -= (total - (prevWd[type] ?? 0)) * (WEALTH_WEIGHTS[type] ?? 0);
       }
+      // Need weighting: container deposits were credited at the flat 0.6
+      // above; subtract the fill-weighted part so an EMPTY container pays
+      // full base and a full one pays storage tier. Withdrawals mirror it.
+      earned -= CONTAINER_NEED_SPAN * (c.fillDeposit - (this.prevFillDep.get(c.id) ?? 0));
+      earned += CONTAINER_NEED_SPAN * (c.fillWithdraw - (this.prevFillWdr.get(c.id) ?? 0));
+      this.prevFillDep.set(c.id, c.fillDeposit);
+      this.prevFillWdr.set(c.id, c.fillWithdraw);
       earned += (c.upgraded - (this.prevUpgraded.get(c.id) ?? 0)) * CONTROLLER_WEIGHT;
       this.prevDeliveredBy.set(c.id, { ...c.deliveredBy });
       this.prevWithdrewBy.set(c.id, { ...c.withdrewBy });
       this.prevUpgraded.set(c.id, c.upgraded);
 
       const b = before.get(c.id);
-      const idle = b !== undefined && b.x === c.x && b.y === c.y && b.store === c.store;
-      const streak = idle ? (this.idleStreak.get(c.id) ?? 0) + 1 : 0;
+      const moved = b !== undefined && (b.x !== c.x || b.y !== c.y);
+      const idle = b !== undefined && !moved && b.store === c.store;
+      const prevStreak = this.idleStreak.get(c.id) ?? 0;
+      const streak = idle ? prevStreak + 1 : 0;
       this.idleStreak.set(c.id, streak);
 
+      const movable = c.store > 0 || bufferStock;
+      const starve = c.role === "transporter" && movable
+        ? STARVE_PENALTY * starvedWeight : 0;
+      const unbalance = c.role === "transporter" && movable
+        ? BALANCE_PENALTY * balanceErr : 0;
+      const mileage = c.role === "transporter" && moved ? TRANSPORT_MOVE_COST : 0;
+      // Idling OUT OF THE WAY is free (Dennis, 2026-07-12): the idle
+      // penalty exists because parked creeps clog paths — a creep parked
+      // off the work tiles isn't clogging anything. Hoarding stays priced:
+      // energy locked in a parked creep is lost to the colony wherever it
+      // sits.
+      const inWay = isInTheWay(this.world, c);
+      const clogging = streak > IDLE_GRACE && inWay;
+      // The transition bonus/charge: only for creeps that were LOITERING
+      // (past grace) — a working creep crossing busy tiles is just working.
+      const wasInWay = this.prevInWay.get(c.id);
+      let park = 0;
+      if (prevStreak > IDLE_GRACE && wasInWay !== undefined && wasInWay !== inWay) {
+        park = wasInWay && !inWay ? PARK_BONUS : -PARK_BONUS;
+      }
+      this.prevInWay.set(c.id, inWay);
       rewards.set(c.id,
-        earned - TICK_PENALTY - (streak > IDLE_GRACE ? IDLE_PENALTY : 0));
+        earned - TICK_PENALTY - starve - unbalance - mileage + park -
+        (clogging ? IDLE_PENALTY : 0) -
+        (streak > IDLE_GRACE && c.store > 0 ? HOARD_PENALTY : 0));
     }
 
     // The governor's reward is the change in COLONY NET WORTH. Spawning is
@@ -334,12 +466,37 @@ export class HarvesterEnv {
     return { rewards, globalReward, done };
   }
 
+  // Weight of the most valuable primary sink with free capacity — 0 when
+  // spawn, extensions, and towers are all topped up. Drives STARVE_PENALTY.
+  starvedSinkWeight(): number {
+    let w = 0;
+    for (const s of this.world.room.structures) {
+      if (!PRIMARY_SINKS.includes(s.type)) continue;
+      const st = this.world.structureEnergy.get(s.id);
+      if (st && st.capacity - st.energy > 0) w = Math.max(w, WEALTH_WEIGHTS[s.type] ?? 0);
+    }
+    return w;
+  }
+
+  // Consecutive idle ticks for one creep (used by the adaptive transporter
+  // quota — a mostly-idle crew is oversized).
+  idleTicks(id: string): number {
+    return this.idleStreak.get(id) ?? 0;
+  }
+
   worldWealth(): number {
     let w = 0;
     for (const s of this.world.room.structures) {
       const weight = WEALTH_WEIGHTS[s.type];
       if (weight === undefined) continue;
-      w += weight * (this.world.structureEnergy.get(s.id)?.energy ?? 0);
+      const st = this.world.structureEnergy.get(s.id);
+      if (!st) continue;
+      w += weight * st.energy;
+      // container curvature: integral of the need-weighted marginal value,
+      // so the governor's wealth-delta reward agrees with per-creep rewards
+      if (s.type === "container" && st.capacity > 0) {
+        w -= CONTAINER_NEED_SPAN * st.energy * st.energy / (2 * st.capacity);
+      }
     }
     // Energy embodied in the base itself (built structures + all sites'
     // funded progress) and in controller progress.

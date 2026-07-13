@@ -12,7 +12,34 @@ const POLICIES: [string, string][] = [
   ["policies/transporter_q.json", "bot/q.transporter.js"],
 ];
 
+// The WHOLE gene pool -> a bot module (Dennis, 2026-07-12): the server
+// governor SAMPLES a body per spawn — fitter genomes proportionally more
+// likely, tilted toward cheap builds when the room is poor and toward the
+// expensive high-output ones when it's flush.
+function writeBodies(quiet: boolean): void {
+  const src = path.resolve(process.cwd(), "policies/bodies.json");
+  if (!fs.existsSync(src)) return;
+  const pools: Record<string, { genome: { work: number; carry: number; move: number }; fitness: number }[]> =
+    JSON.parse(fs.readFileSync(src, "utf8"));
+  const out: Record<string, { genome: { work: number; carry: number; move: number }; fitness: number }[]> = {};
+  for (const [role, pool] of Object.entries(pools)) {
+    out[role] = pool.map(e => ({ genome: e.genome, fitness: Math.round(e.fitness * 1000) / 1000 }));
+  }
+  const code =
+    `// AUTO-GENERATED from policies/bodies.json — do not hand-edit.\n` +
+    `// The evolved gene pool per role (fittest first); the governor samples\n` +
+    `// one genome per spawn, weighted by fitness and the room's wealth.\n` +
+    `module.exports = ${JSON.stringify(out)};\n`;
+  const outPath = path.resolve(process.cwd(), "bot/bodies.js");
+  fs.writeFileSync(outPath, code);
+  if (!quiet) {
+    const sizes = Object.entries(out).map(([r, p]) => `${r}:${p.length}`).join(" ");
+    console.log(`bodies written: bot/bodies.js (pools ${sizes})`);
+  }
+}
+
 export function writeTables(quiet = false): void {
+  writeBodies(quiet);
   for (const [policyFile, moduleFile] of POLICIES) {
     const src = path.resolve(process.cwd(), policyFile);
     if (!fs.existsSync(src)) continue;

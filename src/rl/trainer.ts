@@ -10,8 +10,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   BUILDER_NUM_ACTIONS, HarvesterEnv, NUM_ACTIONS, NUM_STATES,
-  TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, stateNames, type ResetOptions,
+  TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, bestValid, isValidAction,
+  stateNames, vocabFor, type ResetOptions,
 } from "./env.js";
+import { BodyEvolver } from "./evolve.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
@@ -68,6 +70,9 @@ export class TrainingRun {
 
   episode = 1;
   finished = false;
+  // The gene pool persists across EPISODES (that's the whole point);
+  // train.ts seeds it from policies/bodies.json on --continue.
+  evolver = new BodyEvolver();
   lastEpisode: EpisodeStats | null = null;
   history: EpisodeStats[] = [];
   onEpisodeEnd: ((s: EpisodeStats) => void) | null = null;
@@ -130,15 +135,19 @@ export class TrainingRun {
   // investments, construction projects, and deep economies to pay off.
   private scenario(): ResetOptions {
     const t = (this.episode - 1) / Math.max(1, this.episodes);
-    const minTicks = Math.min(400, this.env.defaultTicks);
+    // Dennis (2026-07-12): every episode runs at least 1000 ticks — the
+    // colony economics (TTL waves, container cycles) don't even show up in
+    // shorter laps — then grows 100 ticks per episode to the full length.
+    const minTicks = Math.min(1000, this.env.defaultTicks);
     return {
-      ticks: Math.round(minTicks + (this.env.defaultTicks - minTicks) * t),
+      ticks: Math.min(this.env.defaultTicks, minTicks + 100 * (this.episode - 1)),
       // Alternate the sink regimes so upgrade states keep getting visits.
       spawnStartsFull: this.episode % 2 === 0,
-      // Artificial flicker only in solo mode: a lone creep never crowds a
-      // source, so the robustness pressure must be faked. In joint mode
-      // the spawner's swarm blocks sources for real.
-      flicker: this.solo,
+      // Artificial source flicker DISABLED (Dennis, 2026-07-12 evening —
+      // "we don't need that"): real depletion and crowding provide the
+      // source-unavailable experience; the mechanism stays for --solo-style
+      // experiments but no training mode turns it on.
+      flicker: false,
       creeps: 1,
     };
   }
@@ -152,9 +161,11 @@ export class TrainingRun {
     // hiring every SPAWNER_PERIOD ticks. Deterministic and human-legible —
     // the learning lives in the creep classes. Solo mode: no hiring at all.
     if (!this.solo && this.env.world.tick % TrainingRun.SPAWNER_PERIOD === 0) {
-      const order = scriptedGovernor(this.env);
-      if (order) this.env.trySpawn(order.buildIdx, order.role);
+      const order = scriptedGovernor(this.env, this.evolver);
+      if (order) this.env.trySpawnWithFallback(order.body ?? order.buildIdx, order.role);
     }
+    // Body evolution bookkeeping: adopt newborns, score the dead.
+    this.evolver.tick(this.env.world);
 
     // NO auto-created sites, ever (Dennis, emphatically, 2026-07-12): a
     // construction site exists in training only if the live snapshot
@@ -179,13 +190,20 @@ export class TrainingRun {
       let opt = this.options.get(c.id);
       if (!opt) {
         const s = this.env.stateOf(c);
-        opt = {
-          action: agentFor(c.role).choose(s, learns(c.role) ? this.epsilon : 0),
-          state: s,
-          reward: 0,
-          gammaPow: 1,
-          ticks: 0,
-        };
+        // Masked selection: exploration and greed both pick among VALID
+        // actions only (empty creeps can't "spend", full ones can't
+        // "gather") — physical no-ops are unchoosable.
+        const agent = agentFor(c.role);
+        const vocab = vocabFor(c.role);
+        const eps = learns(c.role) ? this.epsilon : 0;
+        let action: number;
+        if (Math.random() < eps) {
+          const valid = vocab.map((a, i) => isValidAction(c, a) ? i : -1).filter(i => i >= 0);
+          action = valid.length > 0 ? valid[Math.floor(Math.random() * valid.length)] : 0;
+        } else {
+          action = bestValid(agent, s, c, vocab);
+        }
+        opt = { action, state: s, reward: 0, gammaPow: 1, ticks: 0 };
         this.options.set(c.id, opt);
       }
       actions.set(c.id, opt.action);
@@ -228,6 +246,7 @@ export class TrainingRun {
     }
 
     if (done) {
+      this.evolver.flush(this.env.world); // score episode survivors
       if (exploring) {
         this.lastEpisode = {
           episode: this.episode,
