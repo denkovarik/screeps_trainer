@@ -150,12 +150,32 @@ wss.on("connection", (ws) => {
 const BROADCASTS_PER_SECOND = 20;
 const ticksPerInterval = Math.max(1, Math.round(tps / BROADCASTS_PER_SECOND));
 
+// Sampled showcasing (Dennis, 2026-07-13: "it doesn't need to show us every
+// epoch"): only every SHOWCASE_EVERY-th episode plays at watchable speed;
+// the rest SPRINT headless at full sim speed (bounded per interval so the
+// event loop and WebSocket stay responsive). Training that took ~an hour to
+// watch now takes about a minute, and you still see the colony evolve.
+const SHOWCASE_EVERY = parseInt(
+  argv.find(a => a.startsWith("--showcase-every="))?.split("=")[1] ?? "10", 10);
+const SPRINT_TICKS_PER_INTERVAL = 4000; // ~80k t/s at 20 intervals/sec
+const showcased = (ep: number) =>
+  ep % SHOWCASE_EVERY === 1 || SHOWCASE_EVERY <= 1;
+
 setInterval(() => {
   if (paused) return;
 
   let snap;
   if (run) {
-    for (let i = 0; i < ticksPerInterval; i++) run.tick();
+    if (run.finished || showcased(run.episode)) {
+      // watchable: normal throttled ticking
+      for (let i = 0; i < ticksPerInterval; i++) run.tick();
+    } else {
+      // sprint: full speed until the next showcased episode (or budget out)
+      for (let i = 0; i < SPRINT_TICKS_PER_INTERVAL; i++) {
+        run.tick();
+        if (run.finished || showcased(run.episode)) break;
+      }
+    }
     // Episode resets create a new world, and construction ADDS structures
     // mid-episode — viewers need fresh room geometry for both.
     if (run.env.world.room !== lastRoom ||
@@ -169,6 +189,7 @@ setInterval(() => {
     }
     snap = buildSnapshot(run.env.world);
     snap.trainInfo = run.info();
+    snap.trainInfo.sprinting = !run.finished && !showcased(run.episode);
     if (run.finished && !policySaved) {
       policySaved = true;
       const out = path.resolve(process.cwd(), "policies/harvester_q.json");

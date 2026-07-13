@@ -312,7 +312,8 @@ function updateStatsTable() {
   const ti = snapshot.trainInfo;
   if (ti) {
     rows.push(["training", ti.mode === "training"
-      ? `episode ${ti.episode}/${ti.episodes}, ε ${ti.epsilon.toFixed(2)}`
+      ? `episode ${ti.episode}/${ti.episodes}, ε ${ti.epsilon.toFixed(2)}` +
+        (ti.sprinting ? " — ⏩ fast-forward (next showcase soon)" : " — 🎬 showcased episode")
       : "done — greedy policy"]);
     rows.push(["last episode reward", String(ti.lastReward)]);
   }
@@ -888,6 +889,36 @@ function drawLink(px: number, py: number) {
 // energy line from the creep to its work target with bright motes streaming
 // along it (time-driven, so it animates every rAF frame even between sim
 // snapshots). Yellow for upgrading; construction blue for building.
+// Transporter route preview (Dennis, 2026-07-12): a quiet dashed line from
+// the transporter to its CLAIMED target, dashes drifting toward the
+// destination — "where is it going", readable at a glance. Deliberately
+// dimmer and thinner than the work beams: it's a plan, not an action.
+function drawHaulLine(cx: number, cy: number, tx: number, ty: number) {
+  const x1 = cx * tile + tile / 2;
+  const y1 = cy * tile + tile / 2;
+  const x2 = tx * tile + tile / 2;
+  const y2 = ty * tile + tile / 2;
+  const now = performance.now();
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(26, 188, 156, 0.45)"; // transporter teal, quiet
+  ctx.lineWidth = Math.max(1, tile * 0.07);
+  ctx.setLineDash([tile * 0.3, tile * 0.3]);
+  ctx.lineDashOffset = -(now / 45) % (tile * 0.6); // drift toward the target
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // small hollow ring on the destination tile
+  ctx.strokeStyle = "rgba(26, 188, 156, 0.6)";
+  ctx.lineWidth = Math.max(1, tile * 0.06);
+  ctx.beginPath();
+  ctx.arc(x2, y2, tile * 0.32, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawUpgradeBeam(cx: number, cy: number, tx: number, ty: number,
                          rgb = "241, 196, 15") {
   const x1 = cx * tile + tile / 2;
@@ -1010,6 +1041,15 @@ function draw() {
 
   // room exits (doorways to neighboring rooms) along the edges
   drawExits();
+
+  // dropped energy piles: small yellow specks, sized by amount
+  for (const d of snapshot?.dropped ?? []) {
+    const r = Math.max(2, tile * 0.15 * Math.min(1.6, Math.sqrt(d.amount / 50)));
+    ctx.fillStyle = "rgba(241, 196, 15, 0.85)";
+    ctx.beginPath();
+    ctx.arc(d.x * tile + tile / 2, d.y * tile + tile / 2, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // active construction sites: a translucent "ghost" of each structure
   // being built, wrapped in a blue progress ring that sweeps as it's funded
@@ -1183,6 +1223,16 @@ function draw() {
         if (site) {
           const d = Math.max(Math.abs(c.x - site.x), Math.abs(c.y - site.y));
           if (d >= 1 && d <= 3) drawUpgradeBeam(c.x, c.y, site.x, site.y, "52, 152, 219");
+        }
+      }
+      // Transporters show their route: dashed line to the claimed target.
+      if (c.role === "transporter" && c.targetId && c.targetId !== "none") {
+        const st = room.structures.find(t => t.id === c.targetId);
+        const pile = !st && snapshot.dropped
+          ? snapshot.dropped.find(d => d.id === c.targetId) : undefined;
+        const dest = st ?? pile;
+        if (dest && Math.max(Math.abs(c.x - dest.x), Math.abs(c.y - dest.y)) > 1) {
+          drawHaulLine(c.x, c.y, dest.x, dest.y);
         }
       }
       const parts = c.body ? c.body.work + c.body.carry + c.body.move : 3;

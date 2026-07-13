@@ -23,3 +23,6 @@ bot/q.*.js
 
 # Live room snapshots (volatile; static captures in rooms/ are committed)
 rooms/*.live.json
+bot/.last_deployed/
+bot/*.ingame
+bot/bodies.js
