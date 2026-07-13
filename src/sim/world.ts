@@ -111,6 +111,8 @@ export type World = {
   structureEnergy: Map<string, { energy: number; capacity: number }>;
   sourceEnergy: Map<string, SourceState>;
   energyDelivered: number;
+  energyMined: number;   // lifetime harvest total (survives creep deaths)
+  energyWasted: number;  // source energy lost to regen before being harvested
   energyUpgraded: number;
   controllerLevel: number;
   controllerProgress: number; // toward the NEXT level (real thresholds)
@@ -118,23 +120,52 @@ export type World = {
   constructionSites: SimSite[];
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
-  spawning: { readyAt: number; buildIdx: number; role: CreepRole } | null; // one job at a time
+  spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
   creepSeq: number;                     // id counter for spawned creeps
+  // Dropped energy on the ground (dying creeps' cargo); decays like the
+  // real game: ceil(amount/1000) per tick, so small piles vanish fast.
+  dropped: { id: string; x: number; y: number; amount: number }[];
+  dropSeq: number;
+  // How long the spawn has been too poor to spawn (division-of-labor
+  // fallback: past a grace window, harvesters stop trusting the
+  // transporters and deliver directly again).
+  primaryStarvedTicks: number;
 };
+
+export function bodyCostOf(body: BodySpec): number {
+  return body.work * 100 + (body.carry + body.move) * 50;
+}
 
 // Start a spawn job: costs the build's price from the spawn's store, takes
 // 3 ticks per part, then the creep pops onto a free tile next to the spawn.
 // Returns false (and changes nothing) if busy or unaffordable.
-export function trySpawnCreep(world: World, buildIdx = 0, role: CreepRole = "harvester"): boolean {
-  const build = BODY_MENU[buildIdx];
+// `build` is a BODY_MENU index (the fixed menu) or an arbitrary BodySpec —
+// the evolution layer breeds bodies the menu never imagined.
+export function trySpawnCreep(world: World, buildArg: number | BodySpec = 0, role: CreepRole = "harvester"): boolean {
+  const build = typeof buildArg === "number"
+    ? BODY_MENU[buildArg]
+    : { name: "evolved", body: buildArg, cost: bodyCostOf(buildArg) };
   const spawn = world.room.structures.find(s => s.type === "spawn");
   if (!build || !spawn || world.spawning) return false;
-  const st = world.structureEnergy.get(spawn.id);
-  if (!st || st.energy < build.cost) return false;
-  st.energy -= build.cost;
+  if (build.body.move < 1 || build.body.carry + build.body.work < 1) return false;
+  // Like the real engine, spawning draws from the spawn AND extensions.
+  const banks = world.room.structures
+    .filter(s => s.type === "spawn" || s.type === "extension")
+    .map(s => world.structureEnergy.get(s.id))
+    .filter((st): st is { energy: number; capacity: number } => !!st);
+  const total = banks.reduce((sum, st) => sum + st.energy, 0);
+  if (total < build.cost) return false;
+  let remaining = build.cost;
+  for (const st of banks) {
+    const take = Math.min(st.energy, remaining);
+    st.energy -= take;
+    remaining -= take;
+    if (remaining === 0) break;
+  }
   world.spawning = {
     readyAt: world.tick + SPAWN_TICKS_PER_PART * bodyParts(build.body),
-    buildIdx,
+    body: { ...build.body },
+    cost: build.cost,
     role,
   };
   return true;
@@ -266,6 +297,9 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
         fatigue: c.fatigue ?? 0,
         state: "harvesting" as const,
         delivered: 0,
+        mined: 0,
+        fillDeposit: 0,
+        fillWithdraw: 0,
         upgraded: 0,
         deliveredBy: {},
         withdrewBy: {}
@@ -297,6 +331,9 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
       fatigue: 0,
       state: "harvesting",
       delivered: 0,
+      mined: 0,
+      fillDeposit: 0,
+      fillWithdraw: 0,
       upgraded: 0,
       deliveredBy: {},
       withdrewBy: {}
@@ -312,6 +349,8 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     structureEnergy,
     sourceEnergy,
     energyDelivered: 0,
+    energyMined: 0,
+    energyWasted: 0,
     energyUpgraded: 0,
     controllerLevel: room.controller.level ?? 1,
     controllerProgress: room.controller.progress ?? 0,
@@ -319,7 +358,10 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     siteSeq: 0,
     builtValue: 0,
     spawning: null,
-    creepSeq: creeps.length
+    creepSeq: creeps.length,
+    dropped: [],
+    dropSeq: 0,
+    primaryStarvedTicks: 0
   };
 
   // Construction sites the USER placed on the real server ride in with the
@@ -375,6 +417,10 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       src.regenAt = world.tick + SOURCE_REGEN_TICKS;
     }
     if (src.regenAt !== null && world.tick >= src.regenAt) {
+      // energy still in the tank when regen overwrites it = extraction we
+      // could have made this cycle but didn't
+      world.energyWasted += src.energy;
+
       src.energy = src.capacity;
       src.regenAt = null;
     }
@@ -382,7 +428,27 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
 
   // Lifespans: creeps age every tick and die at 0 (any carried energy is
   // lost with them, like an unattended real-game death).
-  world.creeps = world.creeps.filter(c => --c.ttl > 0);
+  world.creeps = world.creeps.filter(c => {
+    if (--c.ttl > 0) return true;
+    // Death drops the cargo where the creep stood (merged into any pile).
+    if (c.store > 0) {
+      const pile = world.dropped.find(d => d.x === c.x && d.y === c.y);
+      if (pile) pile.amount += c.store;
+      else world.dropped.push({ id: `drop-${++world.dropSeq}`, x: c.x, y: c.y, amount: c.store });
+    }
+    return false;
+  });
+
+  // Ground energy decays (real rule: ceil(amount/1000) per tick).
+  for (const d of world.dropped) d.amount -= Math.max(1, Math.ceil(d.amount / 1000));
+  world.dropped = world.dropped.filter(d => d.amount > 0);
+
+  // Starvation clock: how long the spawn has been unable to afford the
+  // cheapest creep. Brief dips (right after hiring) are normal; sustained
+  // starvation means the distribution chain is failing.
+  const spawnSt = world.room.structures.find(s => s.type === "spawn");
+  const spawnEnergy = spawnSt ? world.structureEnergy.get(spawnSt.id)?.energy ?? 0 : 0;
+  world.primaryStarvedTicks = spawnEnergy < 200 ? world.primaryStarvedTicks + 1 : 0;
 
 
 
@@ -390,7 +456,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   // spawn (waits a tick if the whole ring is momentarily crowded).
   if (world.spawning && world.tick >= world.spawning.readyAt) {
     const spawn = world.room.structures.find(s => s.type === "spawn");
-    const build = BODY_MENU[world.spawning.buildIdx];
+    const build = { body: world.spawning.body, cost: world.spawning.cost };
     if (spawn && build) {
       const spot = ringSpots(world.nav, spawn.x, spawn.y, 1, 2)
         .find(s => !world.creeps.some(c => c.x === s.x && c.y === s.y));
@@ -409,6 +475,9 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
           fatigue: 0,
           state: "harvesting",
           delivered: 0,
+          mined: 0,
+          fillDeposit: 0,
+          fillWithdraw: 0,
           upgraded: 0,
           deliveredBy: {},
           withdrewBy: {}
@@ -528,6 +597,8 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
                                 creep.storeCapacity - creep.store);
         src.energy -= amount;
         creep.store += amount;
+        creep.mined += amount;
+        world.energyMined += amount;
         break;
       }
       case "build": {
@@ -562,6 +633,11 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         if (!st || !pos) break;
         if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
         const amount = Math.min(creep.store, st.capacity - st.energy);
+        // fill fraction BEFORE the deposit: the marginal value of energy in
+        // a container falls as it fills (need-weighted rewards).
+        if (pos.type === "container" && st.capacity > 0) {
+          creep.fillDeposit += amount * (st.energy / st.capacity);
+        }
         st.energy += amount;
         creep.store -= amount;
         creep.delivered += amount;
@@ -576,8 +652,24 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
         const amount = Math.min(creep.storeCapacity - creep.store, st.energy);
         st.energy -= amount;
+        // fill fraction AFTER the withdrawal (the same marginal the deposit
+        // side uses — a full deposit+withdraw cycle nets exactly zero).
+        if (pos.type === "container" && st.capacity > 0) {
+          creep.fillWithdraw += amount * (st.energy / st.capacity);
+        }
         creep.store += amount;
         creep.withdrewBy[pos.type] = (creep.withdrewBy[pos.type] ?? 0) + amount;
+        creep.loadedFrom = intent.structureId; // never re-deposit here
+        break;
+      }
+      case "pickup": {
+        const pile = world.dropped.find(d => d.id === intent.pileId);
+        if (!pile) break;
+        if (chebyshev(creep.x, creep.y, pile.x, pile.y) > 1) break;
+        const amount = Math.min(creep.storeCapacity - creep.store, pile.amount);
+        pile.amount -= amount;
+        creep.store += amount;
+        creep.loadedFrom = undefined; // ground energy: bank it anywhere
         break;
       }
       case "upgrade": {
@@ -637,6 +729,7 @@ export function buildSnapshot(world: World): SimSnapshot {
     controllerProgress: world.controllerProgress,
     controllerLevel: world.controllerLevel,
     sites: world.constructionSites.map(s => ({ ...s })),
+    dropped: world.dropped.map(d => ({ ...d })),
     spawnBusy: world.spawning !== null
   };
 }

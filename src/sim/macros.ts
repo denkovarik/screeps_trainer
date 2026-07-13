@@ -75,6 +75,32 @@ export function chebyshev(ax: number, ay: number, bx: number, by: number): numbe
 
 export type Target = { id: string; x: number; y: number };
 
+// Role-aware container targets (Dennis, 2026-07-12): a container NEAR a
+// source is a miner's dump — keep it LOW (0.25) so harvesters never trek
+// because their dump is full; every other container is demand-side stock —
+// keep it HIGH (0.75) so upgraders/builders refuel next door. "Balanced"
+// is this GRADIENT, not uniformity.
+export function containerTarget(world: World, x: number, y: number): number {
+  for (const src of world.room.sources) {
+    if (chebyshev(x, y, src.x, src.y) <= 4) return 0.25;
+  }
+  return 0.75;
+}
+
+// Mean |fill - target| over all containers: the room's balance ERROR.
+// 0 = every container sits at its role's ideal; 1 = maximally wrong.
+export function balanceError(world: World): number {
+  let err = 0, n = 0;
+  for (const st of world.room.structures) {
+    if (st.type !== "container") continue;
+    const se = world.structureEnergy.get(st.id);
+    if (!se || !se.capacity) continue;
+    err += Math.abs(se.energy / se.capacity - containerTarget(world, st.x, st.y));
+    n++;
+  }
+  return n > 0 ? err / n : 0;
+}
+
 // Nearest by true path distance (walls respected), not straight line.
 export function nearest(world: World, creep: SimCreep, targets: Target[]): Target | null {
   let best: Target | null = null;
@@ -131,11 +157,26 @@ export function pickSource(world: World, creep: SimCreep): Target | null {
   // back and forth between the two. Because creeps pick sequentially within
   // a tick (targetId updates immediately), the swarm spreads itself:
   // early pickers fill the near source's slots, later ones see it as full.
-  const open = live.filter(s => {
+  // Even split across sources: physical slots only cap how many creeps FIT
+  // (often 4-6 tiles), but a source regens just 10/tick — the swarm legally
+  // piles onto the near source, drains it early, and stampedes across the
+  // room. Cap each source at its fair share of assigned gatherers so both
+  // sources regen-cycle in parallel and commutes stay short.
+  const sourceIds = new Set(world.room.sources.map(s => s.id));
+  const gatherers = world.creeps.filter(c => c !== creep && sourceIds.has(c.targetId)).length;
+  const share = Math.ceil((gatherers + 1) / world.room.sources.length);
+  const hasSlot = (s: { id: string; x: number; y: number }) => {
     const assigned = world.creeps.filter(c => c !== creep && c.targetId === s.id).length;
-    return assigned < harvestSpots(world, s.x, s.y);
-  });
-  return nearest(world, creep, open.length > 0 ? open : live);
+    return assigned < Math.min(harvestSpots(world, s.x, s.y), share);
+  };
+  const open = live.filter(hasSlot);
+  if (open.length > 0) return nearest(world, creep, open);
+  // Every energized source is fully booked: a REGENERATING source with a
+  // free spot beats queueing behind the mob — park there, harvest on regen.
+  const regenerating = world.room.sources.filter(s =>
+    !world.sourceEnergy.get(s.id)?.blocked && hasSlot(s));
+  if (regenerating.length > 0) return nearest(world, creep, regenerating);
+  return nearest(world, creep, live);
 }
 
 // Commitment with hysteresis: keep the source we're already headed to as
@@ -157,13 +198,24 @@ function committedSource(world: World, creep: SimCreep): Target | null {
 // Delivery priority (Dennis's ladder, 2026-07-12): spawn, extensions, TOWER
 // (keep defenses armed), container, storage as the deepest sink.
 const DELIVERY_PRIORITY = ["spawn", "extension", "tower", "container", "storage"];
+// Division of labor (Dennis, 2026-07-12): while transporters handle
+// distribution, harvesters SHORT-HAUL — bank at the (source-adjacent)
+// containers and get straight back to mining.
+const SHORT_HAUL_PRIORITY = ["container", "storage", "spawn", "extension", "tower"];
+// How long the spawn may stay starved before harvesters stop trusting the
+// transporters and revert to direct delivery (~2 transporter round trips).
+export const STARVATION_GRACE = parseInt(process.env.STARVATION_GRACE ?? "150", 10);
 
 export function pickDeliveryTarget(world: World, creep: SimCreep): Target | null {
   const free = (id: string) => {
     const st = world.structureEnergy.get(id);
     return st ? st.capacity - st.energy > 0 : false;
   };
-  for (const type of DELIVERY_PRIORITY) {
+  const shortHaul =
+    world.creeps.some(c => c.role === "transporter") &&
+    world.primaryStarvedTicks <= STARVATION_GRACE;
+  const priority = shortHaul ? SHORT_HAUL_PRIORITY : DELIVERY_PRIORITY;
+  for (const type of priority) {
     const candidates = world.room.structures.filter(s => s.type === type && free(s.id));
     // nearest() returns null when every candidate is unreachable — fall
     // through to the next priority tier instead of stranding the creep.
@@ -235,8 +287,132 @@ function pickHarvestSpot(world: World, creep: SimCreep, src: Target): Target | n
   return best;
 }
 
+// Coverage: transporters spread across the room by CLAIMING their current
+// target — others pick among unclaimed targets first (falling back to all
+// when everything's claimed). Same de-confliction idea as harvest slots.
+// Energy already EN ROUTE to a sink: what colleagues claiming it carry.
+// A sink is "covered" only when that inbound energy fills its deficit —
+// one 250-capacity feeder never covers a spawn that just spent 550.
+function inboundCarry(world: World, creep: SimCreep, id: string): number {
+  let sum = 0;
+  for (const c of world.creeps) {
+    if (c !== creep && c.role === "transporter" && c.targetId === id) sum += c.store;
+  }
+  return sum;
+}
+
+// Carry capacity already HEADED FOR a pickup target: what colleagues
+// claiming it can still take. The mirror of inboundCarry — one hauler on a
+// 40-tick round trip never covers a source dump refilling at 10/tick, and
+// strict claiming was capping every dump at one hauler (the "harvesters
+// trek to far containers" bug, Dennis 2026-07-12).
+function outboundCapacity(world: World, creep: SimCreep, id: string): number {
+  let sum = 0;
+  for (const c of world.creeps) {
+    if (c !== creep && c.role === "transporter" && c.targetId === id) {
+      sum += c.storeCapacity - c.store;
+    }
+  }
+  return sum;
+}
+
+function unclaimedFirst<T extends { id: string }>(world: World, creep: SimCreep, targets: T[]): T[] {
+  const claimed = new Set(
+    world.creeps
+      .filter(c => c !== creep && c.role === "transporter")
+      .map(c => c.targetId));
+  const free = targets.filter(t => !claimed.has(t.id));
+  return free.length > 0 ? free : targets;
+}
+
 // One tick of a macro action -> a concrete game intent.
+// Busy tiles: anywhere a creep must STAND to do work — adjacent to a
+// source, a store-bearing structure, or the controller. An idle creep
+// parked on one is in somebody's way.
+const busyCache = new WeakMap<World, Set<number>>();
+
+export function busyTiles(world: World): Set<number> {
+  let busy = busyCache.get(world);
+  if (busy) return busy;
+  busy = new Set<number>();
+  const mark = (x: number, y: number) => {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const tx = x + dx, ty = y + dy;
+        if (tx >= 0 && tx < 50 && ty >= 0 && ty < 50) busy.add(idx(tx, ty));
+      }
+    }
+  };
+  for (const src of world.room.sources) mark(src.x, src.y);
+  if (world.room.controller) mark(world.room.controller.x, world.room.controller.y);
+  for (const st of world.room.structures) {
+    if (["spawn", "extension", "tower", "container", "storage"].includes(st.type)) mark(st.x, st.y);
+  }
+  busyCache.set(world, busy);
+  return busy;
+}
+
+export function isInTheWay(world: World, creep: SimCreep): boolean {
+  return busyTiles(world).has(idx(creep.x, creep.y));
+}
+
+// Parking (Dennis, 2026-07-12): an idle creep should stand somewhere OUT
+// OF THE WAY. If it's loitering on a work tile, drift to a quiet neighbor;
+// once out of the way, truly idle. The reward side backs this up: the idle
+// penalty is waived for creeps parked off the work tiles.
+//
+// Transporters STAGE instead of parking anywhere: they wait near the most
+// over-target buffer (a source dump about to burst), so when it spikes the
+// response is seconds, not a cross-room sprint — which is when harvesters
+// otherwise find their dump full and trek (Dennis, 2026-07-12).
+function stagingTarget(world: World, creep: SimCreep): Target | null {
+  let best: Target | null = null;
+  let bestOver = 0.05; // only stage at buffers meaningfully above target
+  for (const b of buffers(world)) {
+    if (!b.capacity) continue;
+    const over = b.energy / b.capacity - containerTarget(world, b.x, b.y);
+    if (over > bestOver) {
+      bestOver = over;
+      best = b;
+    }
+  }
+  return best;
+}
+
+function parkIntent(world: World, creep: SimCreep): CreepIntent {
+  if (creep.role === "transporter") {
+    const stage = stagingTarget(world, creep);
+    if (stage && chebyshev(creep.x, creep.y, stage.x, stage.y) > 3) {
+      return moveToward(world, creep, stage);
+    }
+  }
+  const busy = busyTiles(world);
+  if (!busy.has(idx(creep.x, creep.y))) return { type: "idle" };
+  let fallback: { dx: number; dy: number } | null = null;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const x = creep.x + dx, y = creep.y + dy;
+      if (x < 1 || x > 48 || y < 1 || y > 48) continue;
+      if (world.nav[idx(x, y)] === 1) continue;
+      if (world.creeps.some(c => c !== creep && c.x === x && c.y === y)) continue;
+      if (!busy.has(idx(x, y))) return { type: "move", dx, dy };
+      if (!fallback) fallback = { dx, dy };
+    }
+  }
+  // no quiet neighbor: at least shuffle off this exact work tile
+  return fallback ? { type: "move", ...fallback } : { type: "idle" };
+}
+
 export function macroIntent(world: World, creep: SimCreep, action: MacroAction): CreepIntent {
+  const intent = macroIntentRaw(world, creep, action);
+  // A DELIBERATE idle (nothing to do, target released) becomes a park-step
+  // toward somewhere harmless; stuck-mid-work idles keep their place.
+  if (intent.type === "idle" && creep.targetId === "none") return parkIntent(world, creep);
+  return intent;
+}
+
+function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): CreepIntent {
   switch (action) {
     case "harvest": {
       creep.state = "harvesting";
@@ -245,6 +421,18 @@ export function macroIntent(world: World, creep: SimCreep, action: MacroAction):
       if ((creep.stuckTicks ?? 0) >= 8) creep.targetId = "none";
       const src = committedSource(world, creep);
       if (!src) { creep.targetId = "none"; return { type: "idle" }; }
+      // BANK-FIRST while the source regenerates (the waste/t fix, Dennis's
+      // autonomous-tuning session 2026-07-12): a drained source used to
+      // park its whole crew — cargo and all — for up to 300 ticks. Half of
+      // all source energy regenerated away unharvested. Carrying anything?
+      // Deliver it and come back; the commitment survives in targetId, and
+      // the round trip roughly spans the refill.
+      {
+        const st = world.sourceEnergy.get(src.id);
+        if (st && st.energy === 0 && creep.store > 0) {
+          return macroIntentRaw(world, creep, "deliver");
+        }
+      }
       creep.targetId = src.id;
       if (chebyshev(creep.x, creep.y, src.x, src.y) <= 1) return { type: "harvest", sourceId: src.id };
       // Head for a free spot around the source, not the source itself;
@@ -270,14 +458,51 @@ export function macroIntent(world: World, creep: SimCreep, action: MacroAction):
     }
     case "loadup": {
       creep.state = "withdrawing";
-      const withEnergy = buffers(world).filter(b => b.energy > 0);
-      if (withEnergy.length === 0 || creep.store >= creep.storeCapacity) {
+      if (creep.store >= creep.storeCapacity) {
         creep.targetId = "none";
         return { type: "idle" };
       }
-      // fullest by FRACTION (drain the most-stocked buffer first)
-      withEnergy.sort((a, b) => (b.energy / b.capacity) - (a.energy / a.capacity));
+      // Dropped energy first: it's decaying, so scooping it is always worth
+      // more than the same energy sitting safely in a buffer.
+      const piles = unclaimedFirst(world, creep, world.dropped.filter(d => d.amount >= 10));
+      if (piles.length > 0) {
+        const pile = nearest(world, creep, piles) ?? piles[0];
+        creep.targetId = pile.id;
+        if (chebyshev(creep.x, creep.y, pile.x, pile.y) <= 1) {
+          return { type: "pickup", pileId: pile.id };
+        }
+        return moveToward(world, creep, pile);
+      }
+      const stocked = buffers(world).filter(b => b.energy > 0);
+      if (stocked.length === 0) {
+        creep.targetId = "none";
+        return { type: "idle" };
+      }
+      // Coverage-aware claiming: a buffer stays a valid pickup while its
+      // SURPLUS above the role target exceeds what claimants can haul away
+      // — several transporters may converge on a stuffed source dump.
+      const uncovered = stocked.filter(b =>
+        b.energy - containerTarget(world, b.x, b.y) * (b.capacity || 1) >
+        outboundCapacity(world, creep, b.id));
+      const withEnergy = uncovered.length > 0 ? uncovered
+        : unclaimedFirst(world, creep, stocked);
+      // take from the buffer most ABOVE its role target (source dumps first)
+      const overfill = (b: BufferInfo) =>
+        b.energy / (b.capacity || 1) - containerTarget(world, b.x, b.y);
+      withEnergy.sort((a, b) => overfill(b) - overfill(a));
       const t = withEnergy[0];
+      // Pointless-load guard: only pull from a buffer if the load will have
+      // somewhere better to go — a primary sink with room, or another
+      // buffer meaningfully emptier (else: withdraw + re-deposit carousel).
+      const srcFrac = t.energy / t.capacity;
+      const worthIt = primarySinkFree(world) ||
+        buffers(world).some(b => b.id !== t.id &&
+          b.capacity - b.energy > 0 &&
+          (b.energy / b.capacity) + 0.15 < srcFrac);
+      if (!worthIt) {
+        creep.targetId = "none";
+        return { type: "idle" };
+      }
       creep.targetId = t.id;
       if (chebyshev(creep.x, creep.y, t.x, t.y) <= 1) return { type: "withdraw", structureId: t.id };
       return moveToward(world, creep, t);
@@ -288,9 +513,28 @@ export function macroIntent(world: World, creep: SimCreep, action: MacroAction):
         const st = world.structureEnergy.get(id);
         return st ? st.capacity - st.energy > 0 : false;
       };
-      for (const type of PRIMARY_SINKS) {
-        const candidates = world.room.structures.filter(s => s.type === type && free(s.id));
-        const target = candidates.length > 0 ? nearest(world, creep, candidates) : null;
+      // Division of labor (Dennis, 2026-07-12; tightened 2026-07-13): at
+      // most TWO haulers converge on the primaries at a time — a dedicated
+      // pair covers every spawn wave (500 carried vs 550 deficits), and
+      // capping the convergence frees the rest of the crew for the relay
+      // and balancing. Without the cap, "spawn has free capacity" (true
+      // almost always while spawning) vacuumed in the whole crew and the
+      // controller relay ran dry 62% of the time.
+      const primaryIds = new Set(
+        world.room.structures.filter(st => PRIMARY_SINKS.includes(st.type)).map(st => st.id));
+      const primaryClaimants = world.creeps.filter(c =>
+        c !== creep && c.role === "transporter" && primaryIds.has(c.targetId)).length;
+      let sawFree = false;
+      for (const type of primaryClaimants < 2 ? PRIMARY_SINKS : []) {
+        const withRoom = world.room.structures.filter(s => s.type === type && free(s.id));
+        if (withRoom.length > 0) sawFree = true;
+        const pickFrom = withRoom.filter(t => {
+          const st = world.structureEnergy.get(t.id);
+          const deficit = st ? st.capacity - st.energy : 0;
+          return deficit > inboundCarry(world, creep, t.id);
+        });
+        if (pickFrom.length === 0) continue;
+        const target = nearest(world, creep, pickFrom);
         if (target) {
           creep.targetId = target.id;
           if (chebyshev(creep.x, creep.y, target.x, target.y) <= 1) {
@@ -299,18 +543,52 @@ export function macroIntent(world: World, creep: SimCreep, action: MacroAction):
           return moveToward(world, creep, target);
         }
       }
+      // URGENCY RELAY TIER (Dennis's monitoring round, 2026-07-13): a
+      // demand-side container below 25% is starving its upgraders — the
+      // probe measured the controller relay dry 62% of ticks and upgraders
+      // empty 22% of theirs. Stock it right after the primaries, ahead of
+      // generic balancing.
+      const dryDemand = buffers(world).filter(b => b.capacity > 0 &&
+        containerTarget(world, b.x, b.y) > 0.5 &&
+        b.energy / b.capacity < 0.25 &&
+        b.capacity - b.energy > inboundCarry(world, creep, b.id));
+      if (dryDemand.length > 0) {
+        const target = nearest(world, creep, dryDemand);
+        if (target) {
+          creep.targetId = target.id;
+          if (chebyshev(creep.x, creep.y, target.x, target.y) <= 1) {
+            return { type: "transfer", structureId: target.id };
+          }
+          return moveToward(world, creep, target);
+        }
+      }
+      if (sawFree) {
+        // primaries need energy but colleagues have them all covered
+        return macroIntentRaw(world, creep, "balance");
+      }
       creep.targetId = "none";
       return { type: "idle" };
     }
     case "balance": {
       creep.state = "delivering";
-      const withRoom = buffers(world).filter(b => b.capacity - b.energy > 0 && b.id !== creep.targetId);
+      // Never deposit back into the buffer this load came from — that's
+      // the pointless withdraw/re-deposit carousel... UNLESS it's the only
+      // place left: returning the load beats hoarding it (idle creeps
+      // holding energy lock it away from the colony).
+      let withRoom = unclaimedFirst(world, creep, buffers(world).filter(b =>
+        b.capacity - b.energy > 0 && b.id !== creep.loadedFrom));
+      if (withRoom.length === 0 && creep.store > 0) {
+        withRoom = buffers(world).filter(b => b.capacity - b.energy > 0);
+      }
       if (withRoom.length === 0 || creep.store === 0) {
         creep.targetId = "none";
         return { type: "idle" };
       }
-      // emptiest by fraction: level the buffers
-      withRoom.sort((a, b) => (a.energy / a.capacity) - (b.energy / b.capacity));
+      // most-BELOW-target first: stock the demand-side (controller) buffers
+      // before topping the source dumps (role-aware gradient)
+      const shortfall = (b: BufferInfo) =>
+        b.energy / (b.capacity || 1) - containerTarget(world, b.x, b.y);
+      withRoom.sort((a, b) => shortfall(a) - shortfall(b));
       const t = withRoom[0];
       creep.targetId = t.id;
       if (chebyshev(creep.x, creep.y, t.x, t.y) <= 1) return { type: "transfer", structureId: t.id };

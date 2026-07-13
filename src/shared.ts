@@ -50,10 +50,17 @@ export type SimCreep = {
   fatigue: number;       // >0 = cannot move this tick
   stuckTicks?: number;   // consecutive ticks it wanted to move but couldn't
   state: CreepState;
+  loadedFrom?: string;   // buffer this load was withdrawn from (no re-depositing)
   delivered: number;     // lifetime energy this creep transferred (for reward attribution)
+  mined: number;         // lifetime energy this creep harvested (evolution fitness)
   upgraded: number;      // lifetime energy this creep spent on the controller
   deliveredBy: Record<string, number>; // delivered split by structure type (tiered rewards)
   withdrewBy: Record<string, number>;  // withdrawn split by structure type (tiered penalties)
+  // Need-weighted container accounting: amount x fill-fraction at transfer
+  // time. Depositing into an EMPTY container is worth more than topping a
+  // full one; these let the reward see the difference per creep.
+  fillDeposit: number;
+  fillWithdraw: number;
 };
 
 // What a controller (scripted or trained policy) asks a creep to do this tick.
@@ -63,6 +70,7 @@ export type CreepIntent =
   | { type: "harvest"; sourceId: string }
   | { type: "transfer"; structureId: string }
   | { type: "withdraw"; structureId: string } // take energy OUT of a structure
+  | { type: "pickup"; pileId: string } // scoop dropped energy, range 1
   | { type: "build"; siteId: string } // range 3, 5 energy -> 5 progress per WORK
   | { type: "upgrade" } // controller, range 3, 1 energy -> 1 progress per WORK
   | { type: "idle" };
@@ -87,6 +95,7 @@ export type TrainInfo = {
   epsilon: number;
   lastReward: number; // total reward of the last finished episode
   creeps: number;     // current swarm size (the spawner policy's doing)
+  sprinting?: boolean; // fast-forwarding between showcased episodes
 };
 
 export type SimSnapshot = {
@@ -101,6 +110,8 @@ export type SimSnapshot = {
   controllerLevel: number;
   // All active construction projects (builders work the nearest).
   sites?: SimSite[];
+  // Dropped energy piles on the ground (decaying).
+  dropped?: { id: string; x: number; y: number; amount: number }[];
   spawnBusy?: boolean;      // a creep is currently being spawned
   trainInfo?: TrainInfo;    // present when the server is running a training run
 };
