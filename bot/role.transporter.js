@@ -10,4 +10,14 @@ var ACTIONS = ['loadup', 'fill', 'balance'];
 
 module.exports.run = function (creep) {
   lib.runWithPolicy(creep, Q, ACTIONS, lib.primarySinkFree, lib.buffersHaveEnergy);
+  lib.drawTravelPath(creep); // dashed route in the game client
+
+  // Anti-hoard failsafe: idle for 5+ ticks while holding energy -> give the
+  // load back (any buffer, including where it came from) so the colony can
+  // use it. The yield pass keeps us out of other creeps' way meanwhile.
+  if ((creep.memory._still || 0) >= 5 &&
+      creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
+    delete creep.memory.loadedFrom;
+    lib.macros.balance(creep);
+  }
 };

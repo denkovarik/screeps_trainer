@@ -26,6 +26,29 @@ function buffersHaveEnergy(room) {
   });
 }
 
+// Role-aware container targets (Dennis, 2026-07-12): a container near a
+// source is a miner's DUMP — keep it low (0.25) so harvesters never trek
+// because their dump is full; every other buffer is demand-side STOCK —
+// keep it high (0.75) so upgraders refuel next door. "Balanced" is this
+// gradient, not uniformity.
+function roleTarget(s) {
+  return s.pos.findInRange(FIND_SOURCES, 4).length > 0 ? 0.25 : 0.75;
+}
+
+function fillTargetDelta(s) {
+  return fillFraction(s) - roleTarget(s);
+}
+
+// Mean |fill - target| over the buffers: the room's balance ERROR. Above
+// 0.25 counts as standing transporter work for the quota controller.
+function buffersUnbalanced(room) {
+  var bufs = bufferList(room);
+  if (bufs.length === 0) return false;
+  var err = 0;
+  for (var i = 0; i < bufs.length; i++) err += Math.abs(fillTargetDelta(bufs[i]));
+  return err / bufs.length > 0.25;
+}
+
 function best(table, nActions, state) {
   var b = 0;
   for (var a = 1; a < nActions; a++) {
@@ -91,20 +114,98 @@ function smartMove(creep, target) {
   creep.moveTo(target, opts);
 }
 
+// --- source assignment: slot-aware, so the swarm SPREADS ---
+// A source only "accepts" as many creeps as it has walkable harvest spots.
+// Without this everyone piles onto the closest active source and the other
+// one sits untouched (and when a source drains, the whole mob stampedes).
+function sourceSpots(src) {
+  if (!Memory.sourceSpots) Memory.sourceSpots = {};
+  if (Memory.sourceSpots[src.id] === undefined) {
+    var t = src.room.getTerrain();
+    var n = 0;
+    for (var dx = -1; dx <= 1; dx++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        if (!dx && !dy) continue;
+        if (t.get(src.pos.x + dx, src.pos.y + dy) !== TERRAIN_MASK_WALL) n++;
+      }
+    }
+    Memory.sourceSpots[src.id] = n;
+  }
+  return Memory.sourceSpots[src.id];
+}
+
+function assignedTo(srcId, exceptName) {
+  var n = 0;
+  for (var c in Game.creeps) {
+    if (c !== exceptName && Game.creeps[c].memory.srcId === srcId) n++;
+  }
+  return n;
+}
+
+function pickSource(creep) {
+  var sources = creep.room.find(FIND_SOURCES);
+  // Even split: slots only cap how many creeps FIT, but a source regens just
+  // 10/tick — piling everyone legally onto the near one drains it early and
+  // the whole mob commutes to the other. Cap each source at its fair share
+  // of the creeps currently assigned to any source.
+  var totalAssigned = 0;
+  for (var n in Game.creeps) {
+    if (n !== creep.name && Game.creeps[n].memory.srcId) totalAssigned++;
+  }
+  var share = Math.ceil((totalAssigned + 1) / sources.length);
+  var hasSlot = function (s) {
+    return assignedTo(s.id, creep.name) < Math.min(sourceSpots(s), share);
+  };
+  // 1st choice: an energized source with a free spot.
+  var open = sources.filter(function (s) { return s.energy > 0 && hasSlot(s); });
+  // 2nd: a REGENERATING source with a free spot — waiting beside it beats
+  // queueing behind a mob at the other one.
+  if (open.length === 0) open = sources.filter(hasSlot);
+  // last resort: everything's booked — join the closest active queue.
+  if (open.length === 0) return creep.pos.findClosestByPath(FIND_SOURCES_ACTIVE);
+  return open.length === 1 ? open[0]
+    : (creep.pos.findClosestByPath(open) || open[0]);
+}
+
 // --- macros ---
 function doHarvest(creep) {
   var src = creep.memory.srcId ? Game.getObjectById(creep.memory.srcId) : null;
   // Commitment with hysteresis: keep the target while it has energy.
   if (!src || src.energy === 0) {
-    src = creep.pos.findClosestByPath(FIND_SOURCES_ACTIVE);
-    creep.memory.srcId = src ? src.id : null;
+    var fresh = pickSource(creep);
+    if (fresh && (!src || fresh.energy > 0)) {
+      src = fresh;
+      creep.memory.srcId = src.id;
+    }
   }
   if (!src) return;
+  // BANK-FIRST while the source regenerates: parked-with-cargo harvesters
+  // were letting half the regen budget rot. Deliver the load, come back.
+  if (src.energy === 0 && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
+    doDeliver(creep);
+    return;
+  }
   if (creep.harvest(src) === ERR_NOT_IN_RANGE) smartMove(creep, src);
 }
 
+// Division of labor: while a transporter is alive and the spawn hasn't
+// been starved past the grace window, harvesters SHORT-HAUL — bank at the
+// (source-adjacent) containers and get straight back to mining; the
+// transporters distribute from there. Sustained starvation = the chain is
+// failing, revert to direct delivery until it recovers.
+var SHORT_HAUL_ORDER = [STRUCTURE_CONTAINER, STRUCTURE_STORAGE, STRUCTURE_SPAWN, STRUCTURE_EXTENSION, STRUCTURE_TOWER];
+var STARVATION_GRACE = 150;
+
+function transporterAlive() {
+  for (var n in Game.creeps) {
+    if (Game.creeps[n].memory.role === 'transporter' && !Game.creeps[n].spawning) return true;
+  }
+  return false;
+}
+
 function doDeliver(creep) {
-  var t = findByOrder(creep, DELIVER_ORDER, true);
+  var shortHaul = transporterAlive() && (Memory.starvedTicks || 0) <= STARVATION_GRACE;
+  var t = findByOrder(creep, shortHaul ? SHORT_HAUL_ORDER : DELIVER_ORDER, true);
   if (!t) return;
   if (creep.transfer(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
 }
@@ -121,6 +222,30 @@ function doBuild(creep) {
   if (creep.build(site) === ERR_NOT_IN_RANGE) smartMove(creep, site);
 }
 
+// Maintenance: repair the nearest decayed structure, committed until it's
+// back to full. Walls are excluded — their 300M hitsMax makes them a
+// bottomless energy sink; everything else (containers, roads, ramparts'
+// early hits) decays on its own and needs the standing builder.
+function doRepair(creep) {
+  var t = creep.memory.repairId ? Game.getObjectById(creep.memory.repairId) : null;
+  if (!t || t.hits >= t.hitsMax) {
+    delete creep.memory.repairId;
+    t = creep.pos.findClosestByPath(FIND_STRUCTURES, { filter: function (s) {
+      return s.hits && s.hits < s.hitsMax * 0.8 && s.structureType !== STRUCTURE_WALL;
+    } });
+    if (t) creep.memory.repairId = t.id;
+  }
+  if (!t) return;
+  creep.say('🔧 repair');
+  if (creep.repair(t) === ERR_NOT_IN_RANGE) smartMove(creep, t);
+}
+
+function repairNeeded(room) {
+  return room.find(FIND_STRUCTURES, { filter: function (s) {
+    return s.hits && s.hits < s.hitsMax * 0.8 && s.structureType !== STRUCTURE_WALL;
+  } }).length > 0;
+}
+
 function doUpgrade(creep) {
   var c = creep.room.controller;
   if (!c) return;
@@ -131,7 +256,7 @@ function doUpgrade(creep) {
 // or a container/storage holding energy. A blocked/empty source loses to a
 // nearby buffer automatically (FIND_SOURCES_ACTIVE skips empty ones).
 function doRefuel(creep) {
-  var src = creep.pos.findClosestByPath(FIND_SOURCES_ACTIVE);
+  var src = pickSource(creep);
   var buf = creep.pos.findClosestByPath(FIND_STRUCTURES, { filter: function (s) {
     return BUFFER_TYPES.indexOf(s.structureType) !== -1 &&
       s.store && s.store.getUsedCapacity(RESOURCE_ENERGY) > 0;
@@ -146,39 +271,137 @@ function doRefuel(creep) {
     if (wait && !creep.pos.isNearTo(wait)) smartMove(creep, wait);
     return;
   }
-  var r = useBuf ? creep.withdraw(target, RESOURCE_ENERGY) : creep.harvest(target);
-  if (r === ERR_NOT_IN_RANGE) smartMove(creep, target);
+  if (useBuf) {
+    delete creep.memory.srcId; // not holding a harvest slot
+    if (creep.withdraw(target, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, target);
+  } else {
+    creep.memory.srcId = target.id; // refuel-harvesting occupies a slot too
+    if (creep.harvest(target) === ERR_NOT_IN_RANGE) smartMove(creep, target);
+  }
 }
 
 // --- transporter macros ---
+// Coverage: a transporter CLAIMS its current target (memory.haulTarget);
+// colleagues pick among unclaimed targets first, so the crew spreads across
+// containers and sinks instead of convoying to the same one.
+function unclaimedFirst(creep, targets) {
+  var claimed = {};
+  for (var n in Game.creeps) {
+    var c = Game.creeps[n];
+    if (c.name !== creep.name && c.memory.role === 'transporter' && c.memory.haulTarget) {
+      claimed[c.memory.haulTarget] = true;
+    }
+  }
+  var free = targets.filter(function (t) { return !claimed[t.id]; });
+  return free.length > 0 ? free : targets;
+}
+
 function fillFraction(s) {
   var cap = s.store.getCapacity(RESOURCE_ENERGY) || 1;
   return s.store.getUsedCapacity(RESOURCE_ENERGY) / cap;
 }
 
 function doLoadup(creep) {
-  var bufs = bufferList(creep.room).filter(function (s) {
+  // Dropped energy first: it decays, so scooping it beats any buffer.
+  var pile = creep.pos.findClosestByPath(FIND_DROPPED_RESOURCES, { filter: function (r) {
+    return r.resourceType === RESOURCE_ENERGY && r.amount >= 10;
+  } });
+  if (pile) {
+    delete creep.memory.loadedFrom; // ground energy can be banked anywhere
+    creep.memory.haulTarget = pile.id;
+    if (creep.pickup(pile) === ERR_NOT_IN_RANGE) smartMove(creep, pile);
+    return;
+  }
+  var stocked = bufferList(creep.room).filter(function (s) {
     return s.store.getUsedCapacity(RESOURCE_ENERGY) > 0;
   });
-  if (bufs.length === 0) return;
-  bufs.sort(function (a, b) { return fillFraction(b) - fillFraction(a); }); // fullest first
+  if (stocked.length === 0) return;
+  // Coverage-aware claiming: a buffer stays a valid pickup while its
+  // surplus above the role target exceeds the free capacity of the
+  // transporters already claiming it — several may converge on a stuffed
+  // source dump (one hauler per dump couldn't keep pace with mining).
+  var uncovered = stocked.filter(function (s) {
+    var surplus = s.store.getUsedCapacity(RESOURCE_ENERGY) -
+      roleTarget(s) * (s.store.getCapacity(RESOURCE_ENERGY) || 1);
+    var claimedCap = 0;
+    for (var n in Game.creeps) {
+      var c = Game.creeps[n];
+      if (c.name !== creep.name && c.memory.role === 'transporter' &&
+          c.memory.haulTarget === s.id) {
+        claimedCap += c.store.getFreeCapacity(RESOURCE_ENERGY);
+      }
+    }
+    return surplus > claimedCap;
+  });
+  var bufs = uncovered.length > 0 ? uncovered : unclaimedFirst(creep, stocked);
+  bufs.sort(function (a, b) { return fillTargetDelta(b) - fillTargetDelta(a); }); // most above target first
   var t = bufs[0];
+  // Pointless-load guard: only pull from a buffer if the load has somewhere
+  // better to go — a primary sink with room, or a meaningfully emptier
+  // buffer (else it's the withdraw/re-deposit carousel).
+  var srcFrac = fillFraction(t);
+  var worthIt = primarySinkFree(creep.room) ||
+    bufferList(creep.room).some(function (b) {
+      return b.id !== t.id &&
+        b.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
+        fillFraction(b) + 0.15 < srcFrac;
+    });
+  if (!worthIt) return;
+  creep.memory.haulTarget = t.id;
   if (creep.withdraw(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
+  else creep.memory.loadedFrom = t.id;
 }
 
 function doFill(creep) {
-  var t = findByOrder(creep, PRIMARY_SINKS, true);
+  var t = null;
+  // At most TWO haulers converge on the primaries; the rest serve the
+  // relay/balance (mirror of the sim's division of labor).
+  var primaryClaimants = 0;
+  for (var pn in Game.creeps) {
+    var pc = Game.creeps[pn];
+    if (pc.name === creep.name || pc.memory.role !== 'transporter') continue;
+    var pt = pc.memory.haulTarget ? Game.getObjectById(pc.memory.haulTarget) : null;
+    if (pt && pt.structureType && PRIMARY_SINKS.indexOf(pt.structureType) !== -1) primaryClaimants++;
+  }
+  for (var i = 0; primaryClaimants < 2 && i < PRIMARY_SINKS.length && !t; i++) {
+    var type = PRIMARY_SINKS[i];
+    var candidates = unclaimedFirst(creep, creep.room.find(FIND_STRUCTURES, { filter: function (s) {
+      return s.structureType === type && s.store &&
+        s.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
+    } }));
+    if (candidates.length > 0) t = creep.pos.findClosestByPath(candidates) || candidates[0];
+  }
+  // URGENCY RELAY TIER: a demand-side container below 25% starves its
+  // upgraders — stock it right after the primaries.
+  if (!t) {
+    var dry = unclaimedFirst(creep, bufferList(creep.room).filter(function (s) {
+      return roleTarget(s) > 0.5 && fillFraction(s) < 0.25 &&
+        s.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
+    }));
+    if (dry.length > 0) t = creep.pos.findClosestByPath(dry) || dry[0];
+  }
   if (!t) return;
+  creep.memory.haulTarget = t.id;
   if (creep.transfer(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
 }
 
 function doBalance(creep) {
-  var bufs = bufferList(creep.room).filter(function (s) {
-    return s.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
-  });
+  var bufs = unclaimedFirst(creep, bufferList(creep.room).filter(function (s) {
+    // never back into the buffer this load came from (the carousel)
+    return s.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
+      s.id !== creep.memory.loadedFrom;
+  }));
+  if (bufs.length === 0 && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
+    // Nothing else has room: RETURN the load rather than hoard it — idle
+    // creeps holding energy lock it away from the colony.
+    bufs = bufferList(creep.room).filter(function (s) {
+      return s.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
+    });
+  }
   if (bufs.length === 0) return;
-  bufs.sort(function (a, b) { return fillFraction(a) - fillFraction(b); }); // emptiest first
+  bufs.sort(function (a, b) { return fillTargetDelta(a) - fillTargetDelta(b); }); // most below target first
   var t = bufs[0];
+  creep.memory.haulTarget = t.id;
   if (creep.transfer(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
 }
 
@@ -188,6 +411,7 @@ var MACROS = {
   withdraw: doWithdraw,
   refuel: doRefuel,
   build: doBuild,
+  repair: doRepair,
   upgrade: doUpgrade,
   loadup: doLoadup,
   fill: doFill,
@@ -249,7 +473,11 @@ function runWithPolicy(creep, table, actions, contextFn, bit3Fn) {
     m.nact = actions.length;
     m.act = bestValid(creep, table, actions, s);
   }
-  var macro = MACROS[actions[m.act]];
+  var action = actions[m.act];
+  // Only gatherers hold a harvest slot; release it while doing other work
+  // so the source's spots stay honest.
+  if (action !== 'harvest' && action !== 'refuel') delete m.srcId;
+  var macro = MACROS[action];
   if (macro) macro(creep);
 }
 
@@ -291,13 +519,102 @@ function yieldToNeighbors(creep) {
   }
 }
 
+// Parking (Dennis, 2026-07-12): idle creeps should stand OUT OF THE WAY.
+// A creep is "in the way" when it occupies a work tile — anything adjacent
+// to a source, a store-bearing structure, or the controller. Work-idle
+// creeps (tracked by the governor's _qi counter: no movement, no store
+// change) drift to a quiet neighboring tile and wait there.
+var HOTSPOT_TYPES = [STRUCTURE_SPAWN, STRUCTURE_EXTENSION, STRUCTURE_TOWER, STRUCTURE_CONTAINER, STRUCTURE_STORAGE];
+
+function posInTheWay(pos, room) {
+  if (pos.findInRange(FIND_SOURCES, 1).length > 0) return true;
+  if (room.controller && pos.getRangeTo(room.controller) <= 1) return true;
+  return pos.findInRange(FIND_STRUCTURES, 1, { filter: function (s) {
+    return HOTSPOT_TYPES.indexOf(s.structureType) !== -1;
+  } }).length > 0;
+}
+
+function parkIdle(creep) {
+  if ((creep.memory._qi || 0) < 5) return;                 // not loitering yet
+  var act = creep.memory.act;
+  if (act === 'harvest' || act === 'refuel' || act === 'loadup') return; // deliberate wait
+  // Transporters STAGE near the most over-target buffer (usually a source
+  // dump about to burst) instead of parking anywhere — instant response
+  // beats a cross-room sprint, and harvesters stop finding their dump full.
+  if (creep.memory.role === 'transporter') {
+    var stage = null, bestOver = 0.05;
+    var bufs = bufferList(creep.room);
+    for (var i = 0; i < bufs.length; i++) {
+      var over = fillTargetDelta(bufs[i]);
+      if (over > bestOver) { bestOver = over; stage = bufs[i]; }
+    }
+    if (stage && creep.pos.getRangeTo(stage) > 3) {
+      smartMove(creep, stage);
+      return;
+    }
+  }
+  if (!posInTheWay(creep.pos, creep.room)) return;         // already harmless
+  var t = creep.room.getTerrain();
+  var fallback = null;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      var x = creep.pos.x + dx, y = creep.pos.y + dy;
+      if (x < 1 || x > 48 || y < 1 || y > 48) continue;
+      if (t.get(x, y) === TERRAIN_MASK_WALL) continue;
+      var pos = new RoomPosition(x, y, creep.room.name);
+      if (pos.lookFor(LOOK_CREEPS).length > 0) continue;
+      var blocked = pos.lookFor(LOOK_STRUCTURES).some(function (s) {
+        return s.structureType !== STRUCTURE_ROAD && s.structureType !== STRUCTURE_CONTAINER &&
+          s.structureType !== STRUCTURE_RAMPART;
+      });
+      if (blocked) continue;
+      if (!posInTheWay(pos, creep.room)) {
+        creep.move(creep.pos.getDirectionTo(pos));
+        return;
+      }
+      if (!fallback) fallback = pos;
+    }
+  }
+  if (fallback) creep.move(creep.pos.getDirectionTo(fallback));
+}
+
+// In-game route visual (Dennis, 2026-07-12): draw the EXACT cached path a
+// creep is about to walk (moveTo keeps it in memory._move) as a dashed
+// teal polyline in the real Screeps client, with a ring on the destination.
+// Visuals last one tick, so this is called every tick while traveling.
+function drawTravelPath(creep) {
+  var mv = creep.memory._move;
+  if (!mv || !mv.path) return;
+  var path;
+  try {
+    path = Room.deserializePath(mv.path);
+  } catch (e) {
+    return;
+  }
+  if (!path || !path.length) return;
+  var pts = [[creep.pos.x, creep.pos.y]];
+  for (var i = 0; i < path.length; i++) pts.push([path[i].x, path[i].y]);
+  creep.room.visual.poly(pts, {
+    stroke: '#1abc9c', strokeWidth: 0.12, opacity: 0.5, lineStyle: 'dashed'
+  });
+  var last = path[path.length - 1];
+  creep.room.visual.circle(last.x, last.y, {
+    radius: 0.35, stroke: '#1abc9c', fill: 'transparent', opacity: 0.6
+  });
+}
+
 module.exports = {
   runWithPolicy: runWithPolicy,
+  drawTravelPath: drawTravelPath,
+  parkIdle: parkIdle,
   sinkFree: sinkFree,
   storedAvail: storedAvail,
   siteExists: siteExists,
+  repairNeeded: repairNeeded,
   primarySinkFree: primarySinkFree,
   buffersHaveEnergy: buffersHaveEnergy,
+  buffersUnbalanced: buffersUnbalanced,
   yieldToNeighbors: yieldToNeighbors,
   macros: MACROS
 };

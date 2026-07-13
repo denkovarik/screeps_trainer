@@ -24,6 +24,21 @@ module.exports.run = function (creep) {
     return;
   }
 
-  // Nothing to build: act like a (trained) harvester.
+  // Standing maintenance (Dennis, 2026-07-12): with nothing to build, the
+  // retained builder repairs decaying structures — same edge-triggered
+  // fill/work cycle, repair instead of build. (memory.repairId keeps the
+  // commitment even after the target climbs back over the 80% threshold.)
+  if (creep.memory.repairId || lib.repairNeeded(creep.room)) {
+    var carried = creep.store.getUsedCapacity(RESOURCE_ENERGY);
+    if (carried === 0) creep.memory.filling = true;
+    else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) creep.memory.filling = false;
+    if (creep.memory.filling === undefined) creep.memory.filling = carried === 0;
+
+    if (creep.memory.filling) lib.macros.refuel(creep);
+    else lib.macros.repair(creep);
+    return;
+  }
+
+  // Nothing to build or repair: act like a (trained) harvester.
   lib.runWithPolicy(creep, Qh, HARVESTER_ACTIONS, lib.sinkFree);
 };
