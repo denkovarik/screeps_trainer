@@ -406,7 +406,10 @@ export let containerTarget = 2;
 export function setContainerTarget(n: number): void {
   containerTarget = Math.max(0, Math.min(5, n));
 }
-export const CONTAINER_SPACING = 1000;
+export let containerSpacing = 1000;
+export function setContainerSpacing(n: number): void {
+  containerSpacing = Math.max(0, n);
+}
 
 // Placement-training shortcut (the human's call): the build PROCESS is not
 // what we're optimizing, the position in USE is. In "built" mode the
@@ -441,7 +444,7 @@ export function autoPlaceContainer(world: World): void {
   // SEQUENTIAL: one container at a time, spaced so the colony adapts to
   // each before the next location is chosen (and judged).
   const last = placements[placements.length - 1];
-  if (last && world.tick - last.tick < CONTAINER_SPACING) return;
+  if (last && world.tick - last.tick < containerSpacing) return;
   const stage = existing + 1;
   const tryPlace = (x: number, y: number): boolean =>
     containerPlacementMode === "built"

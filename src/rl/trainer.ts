@@ -14,11 +14,11 @@ import {
   stateNames, vocabFor, type ResetOptions,
 } from "./env.js";
 import { BodyEvolver } from "./evolve.js";
-import { PlacementEvolver } from "./place.js";
+import { PlacementEvolver, type PlacementElite } from "./place.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
-import { setContainerPlacer, setContainerPlacementMode, setContainerTarget } from "../sim/world.js";
+import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
 
 // A placement is judged by the wealth-throughput window it created (from
@@ -26,7 +26,21 @@ import type { TrainInfo } from "../shared.js";
 // this are too noisy to count. Containers appear PRE-BUILT in training (the
 // human's shortcut: we optimize positions in USE, not the build process).
 const PLACEMENT_MIN_WINDOW = 600;
-const CONTAINERS_MAX = 2;
+
+// The human's 3-round protocol (PLACE_ROUND env var selects the round; the
+// per-room pools PERSIST across rounds so nothing retrains from scratch):
+//   1     -- one container only; learn its position.
+//   2     -- container 1 FROZEN at round-1's best, placed at episode start;
+//            learn container 2's position.
+//   joint -- both containers at start; both pools keep evolving together,
+//            seeded by rounds 1+2, to hunt a better joint configuration.
+type PlacementRound = "1" | "2" | "joint";
+const PLACEMENT_ROUND: PlacementRound =
+  (process.env.PLACE_ROUND as PlacementRound) || "1";
+const ROUND_EXPLORING: Record<PlacementRound, number[]> =
+  { "1": [1], "2": [2], "joint": [1, 2] };
+const ROUND_TARGET: Record<PlacementRound, number> =
+  { "1": 1, "2": 2, "joint": 2 };
 
 export type EpisodeStats = {
   episode: number;
@@ -129,15 +143,27 @@ export class TrainingRun {
     // room geometries): the room name keys the persisted elite pool.
     const roomKey = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
     this.placeEvolver = new PlacementEvolver(roomKey);
-    // Curriculum staging: frozen stages exploit their learned best; the
-    // current explore-stage searches. Which stage explores is data-driven
-    // (enough judged trials freezes a stage), so it survives restarts.
-    setContainerPlacer((stage) =>
-      this.placeEvolver.placementFor(stage, CONTAINERS_MAX));
+    // Round control: frozen stages exploit their learned best; the round's
+    // exploring stage(s) search.
+    setContainerPlacer((stage) => {
+      if (ROUND_EXPLORING[PLACEMENT_ROUND].includes(stage)) {
+        return this.placeEvolver.candidate(stage);
+      }
+      const b = this.placeEvolver.best(stage);
+      return b ? { x: b.x, y: b.y } : this.placeEvolver.candidate(stage);
+    });
     // Training-only: containers materialize fully built (positions in USE
     // are the thing under optimization). Real play still builds sites.
     setContainerPlacementMode("built");
-    setContainerTarget(this.placeEvolver.exploreStage(CONTAINERS_MAX));
+    setContainerTarget(ROUND_TARGET[PLACEMENT_ROUND]);
+    // Round 1 has a single container; later rounds place everything at the
+    // episode start (the frozen container is part of the world from tick 0).
+    setContainerSpacing(PLACEMENT_ROUND === "1" ? 1000 : 0);
+    console.log(`[placement] round ${PLACEMENT_ROUND}: exploring stage(s) ` +
+      `${ROUND_EXPLORING[PLACEMENT_ROUND].join(",")}; pools carry ` +
+      `${Object.entries(this.placeEvolver.stages).map(([s, p]) =>
+        `s${s}:${(p as PlacementElite[]).reduce((a, e) => a + e.visits, 0)}t`)
+        .join(" ") || "nothing yet"}`);
     this.env = new HarvesterEnv(roomPath, maxTicks);
     this.agent = policies.harvester ?? new QLearner(NUM_STATES, NUM_ACTIONS);
     this.upgrader = policies.upgrader ?? new QLearner(NUM_STATES, UPGRADER_NUM_ACTIONS);
@@ -290,22 +316,26 @@ export class TrainingRun {
         {
           const w = this.env.world;
           const placements = w.containerPlacements ?? [];
-          const exploring = this.placeEvolver.exploreStage(CONTAINERS_MAX);
+          const exploring = ROUND_EXPLORING[PLACEMENT_ROUND];
           for (let i = 0; i < placements.length; i++) {
             const stage = i + 1;
-            if (stage !== exploring) continue;   // frozen stages aren't re-judged
+            if (!exploring.includes(stage)) continue;  // frozen stages aren't re-judged
             const start = placements[i];
-            const endTick = placements[i + 1]?.tick ?? w.tick;
-            const endWealth = placements[i + 1]?.wealth
-              ?? (w.energyDelivered + w.energyUpgraded + w.builtValue);
+            // In the joint round both containers land at the start, so both
+            // windows span (almost) the whole episode -- shared credit is
+            // inherent to judging a configuration jointly.
+            const endTick = PLACEMENT_ROUND === "joint"
+              ? w.tick : (placements[i + 1]?.tick ?? w.tick);
+            const endWealth = PLACEMENT_ROUND === "joint"
+              ? (w.energyDelivered + w.energyUpgraded + w.builtValue)
+              : (placements[i + 1]?.wealth
+                 ?? (w.energyDelivered + w.energyUpgraded + w.builtValue));
             const dt = endTick - start.tick;
             if (dt >= PLACEMENT_MIN_WINDOW) {
               this.placeEvolver.report(stage, { x: start.x, y: start.y },
                                        (endWealth - start.wealth) / dt);
             }
           }
-          // advance the curriculum for the next episode if a stage froze
-          setContainerTarget(this.placeEvolver.exploreStage(CONTAINERS_MAX));
         }
         this.episode++;
         this.epsilon = Math.max(this.epsilonMin, this.epsilon * this.epsilonDecay);
