@@ -170,10 +170,18 @@ export class TrainingRun {
         if (stage === 1) {
           this.placeEvolver.reload();                 // fresh state per episode
           this.placeEvolver.reloadHistoryTail();
-          // show every container the learning knows about
-          const known = Object.keys(this.placeEvolver.stages)
-            .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
-          setContainerTarget(Math.max(1, ...known));
+          // Mirror the ACTIVE round's configuration (round 1 shows ONE
+          // container even though later stages have data); only when no
+          // round is running show everything the learning knows about.
+          const prog = readProgress(this.placeEvolver.room);
+          if (prog && !prog.done && Date.now() - prog.at < 60_000
+              && ROUND_TARGET[prog.round] !== undefined) {
+            setContainerTarget(ROUND_TARGET[prog.round]);
+          } else {
+            const known = Object.keys(this.placeEvolver.stages)
+              .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
+            setContainerTarget(Math.max(1, ...known));
+          }
         }
         // alternate: even episodes replay the reigning BEST layout, odd
         // episodes replay the trainer's MOST RECENT trial -- so the human
