@@ -128,9 +128,9 @@ export class TrainingRun {
     // room geometries): the room name keys the persisted elite pool.
     const roomKey = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
     this.placeEvolver = new PlacementEvolver(roomKey);
-    setContainerPlacer(() => this.placeEvolver.candidate());
-    // Training-only: the container materializes fully built (position in
-    // USE is the thing under optimization). Real play still builds sites.
+    setContainerPlacer((count) => this.placeEvolver.candidate(count));
+    // Training-only: containers materialize fully built (positions in USE
+    // are the thing under optimization). Real play still builds sites.
     setContainerPlacementMode("built");
     this.env = new HarvesterEnv(roomPath, maxTicks);
     this.agent = policies.harvester ?? new QLearner(NUM_STATES, NUM_ACTIONS);
@@ -283,10 +283,10 @@ export class TrainingRun {
         // short curriculum episodes train creeps but don't judge positions.
         {
           const w = this.env.world;
-          if (w.containerPos && w.tick >= PLACEMENT_MIN_TICKS) {
+          if (w.containerPositions?.length && w.tick >= PLACEMENT_MIN_TICKS) {
             const fitness = (w.energyDelivered + w.energyUpgraded + w.builtValue)
               / Math.max(1, w.tick);
-            this.placeEvolver.report(w.containerPos.x, w.containerPos.y, fitness);
+            this.placeEvolver.report(w.containerPositions, fitness);
           }
         }
         this.episode++;

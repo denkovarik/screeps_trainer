@@ -1,21 +1,21 @@
-// Container-placement evolution: learn WHERE the auto-placed container
+// Container-placement evolution: learn WHERE the auto-placed containers
 // should go, one episode = one trial (the same shape as body evolution).
 //
-// Genome: an (x, y) tile. Fitness: the episode's colony wealth throughput
-// (energy delivered + controller progress, per tick) -- wealth-deltas, not
-// hand-tiered bonuses, per the reward-hacking lessons in the README.
-// Selection: a small elite pool; new episodes mutate an elite +/-2 tiles,
-// with a fresh-random fraction so the search never tunnels. Fitness is a
-// RUNNING AVERAGE across repeat visits because single episodes are noisy.
+// Genome: a SET of (x, y) tiles -- one per container (the human started
+// with one, then two; the code is count-agnostic). Fitness: the episode's
+// colony wealth throughput per tick. Selection: elite pool; a new episode
+// mutates ONE position of an elite by +/-2 tiles (single-gene mutation
+// keeps credit assignment clean), with a fresh-random fraction. Fitness is
+// a RUNNING AVERAGE across repeat visits because single episodes are noisy.
 //
-// Persistence is PER ROOM (the human's requirement: good spots in W3N4 mean
-// nothing in another room): policies/placement.<room>.json, plus an
-// append-only .history.jsonl of every (x, y, fitness) trial -- the raw data
-// for a future heat-map overlay in the viewer.
+// Persistence is PER ROOM (spots don't transfer between room geometries):
+// policies/placement.<room>.json + an append-only .history.jsonl of every
+// trial -- raw data for a heat-map overlay later.
 import fs from "node:fs";
 import path from "node:path";
 
-export type PlacementElite = { x: number; y: number; fitness: number; visits: number };
+export type Pos = { x: number; y: number };
+export type PlacementElite = { positions: Pos[]; fitness: number; visits: number };
 
 const POOL_SIZE = 10;
 const MUTATE_RADIUS = 2;
@@ -30,6 +30,12 @@ function historyFile(room: string): string {
 }
 
 const clamp = (v: number) => Math.max(1, Math.min(48, Math.round(v)));
+const randPos = (): Pos => ({ x: clamp(1 + Math.random() * 47), y: clamp(1 + Math.random() * 47) });
+
+// (A,B) and (B,A) are the same layout: normalize order before comparing.
+function key(positions: Pos[]): string {
+  return positions.map(p => `${p.x},${p.y}`).sort().join("|");
+}
 
 export class PlacementEvolver {
   elites: PlacementElite[] = [];
@@ -38,7 +44,9 @@ export class PlacementEvolver {
   constructor(readonly room: string) {
     try {
       const saved = JSON.parse(fs.readFileSync(stateFile(room), "utf8"));
-      this.elites = saved.elites ?? [];
+      // older single-position schema is discarded (different experiment)
+      this.elites = (saved.elites ?? []).filter((e: PlacementElite) =>
+        Array.isArray(e.positions));
       this.trials = saved.trials ?? 0;
     } catch {
       /* fresh room: no saved placement knowledge yet */
@@ -51,33 +59,38 @@ export class PlacementEvolver {
       { room: this.room, trials: this.trials, elites: this.elites }, null, 1));
   }
 
-  // The next position to TRY: mutate an elite, or explore fresh.
-  candidate(): { x: number; y: number } {
-    if (this.elites.length === 0 || Math.random() < FRESH_RATE) {
-      return { x: clamp(1 + Math.random() * 47), y: clamp(1 + Math.random() * 47) };
+  // The next layout to TRY (`count` containers): mutate an elite or explore.
+  candidate(count: number): Pos[] {
+    const usable = this.elites.filter(e => e.positions.length === count);
+    if (usable.length === 0 || Math.random() < FRESH_RATE) {
+      return Array.from({ length: count }, randPos);
     }
-    const e = this.elites[Math.floor(Math.random() * this.elites.length)];
-    return {
-      x: clamp(e.x + (Math.random() * 2 - 1) * MUTATE_RADIUS),
-      y: clamp(e.y + (Math.random() * 2 - 1) * MUTATE_RADIUS),
+    const e = usable[Math.floor(Math.random() * usable.length)];
+    const mutated = e.positions.map(p => ({ ...p }));
+    const i = Math.floor(Math.random() * mutated.length);
+    mutated[i] = {
+      x: clamp(mutated[i].x + (Math.random() * 2 - 1) * MUTATE_RADIUS),
+      y: clamp(mutated[i].y + (Math.random() * 2 - 1) * MUTATE_RADIUS),
     };
+    return mutated;
   }
 
-  report(x: number, y: number, fitness: number): void {
+  report(positions: Pos[], fitness: number): void {
     this.trials++;
-    const hit = this.elites.find(e => e.x === x && e.y === y);
+    const k = key(positions);
+    const hit = this.elites.find(e => key(e.positions) === k);
     if (hit) {
       hit.fitness = (hit.fitness * hit.visits + fitness) / (hit.visits + 1);
       hit.visits++;
     } else {
-      this.elites.push({ x, y, fitness, visits: 1 });
+      this.elites.push({ positions, fitness, visits: 1 });
     }
     this.elites.sort((a, b) => b.fitness - a.fitness);
     if (this.elites.length > POOL_SIZE) this.elites.length = POOL_SIZE;
     this.save();
     try {
       fs.appendFileSync(historyFile(this.room),
-        JSON.stringify({ x, y, fitness: Math.round(fitness * 1000) / 1000 }) + "\n");
+        JSON.stringify({ positions, fitness: Math.round(fitness * 1000) / 1000 }) + "\n");
     } catch {
       /* history is best-effort */
     }

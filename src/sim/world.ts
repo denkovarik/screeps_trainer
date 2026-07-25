@@ -120,9 +120,9 @@ export type World = {
   constructionSites: SimSite[];
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
-  // Where this episode's auto-container landed -- the placement-evolution
+  // Where this episode's auto-containers landed -- the placement-evolution
   // genome under trial; fitness is reported against it at episode end.
-  containerPos?: { x: number; y: number };
+  containerPositions?: { x: number; y: number }[];
   spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
   creepSeq: number;                     // id counter for spawned creeps
   // Dropped energy on the ground (dying creeps' cargo); decays like the
@@ -391,11 +391,17 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
 // trainer will later learn to beat, making WHERE the trainable variable.
 // Builders already spawn once a site exists; that machinery is untouched.
 // Pluggable placement brain: when training sets a placer, IT chooses the
-// candidate tile (learned placement); otherwise the position is random --
-// the baseline the learner must beat.
-export let containerPlacer: (() => { x: number; y: number }) | null = null;
-export function setContainerPlacer(fn: (() => { x: number; y: number }) | null): void {
+// candidate tiles (learned layout); otherwise positions are random -- the
+// baseline the learner must beat. `containerTarget` is how many containers
+// the room auto-places at RCL2+ (the human's experiment: 1, then 2).
+export let containerPlacer: ((count: number) => { x: number; y: number }[]) | null = null;
+export function setContainerPlacer(
+  fn: ((count: number) => { x: number; y: number }[]) | null): void {
   containerPlacer = fn;
+}
+export let containerTarget = 2;
+export function setContainerTarget(n: number): void {
+  containerTarget = Math.max(0, Math.min(5, n));
 }
 
 // Placement-training shortcut (the human's call): the build PROCESS is not
@@ -423,32 +429,42 @@ function placeBuiltContainer(world: World, x: number, y: number): boolean {
 
 export function autoPlaceContainer(world: World): void {
   if (world.controllerLevel < 2) return;
-  if (world.room.structures.some(s => s.type === "container")) return;
-  if (world.constructionSites.some(s => s.type === "container")) return;
+  const existing =
+    world.room.structures.filter(s => s.type === "container").length +
+    world.constructionSites.filter(s => s.type === "container").length;
+  const need = containerTarget - existing;
+  if (need <= 0) return;
   const tryPlace = (x: number, y: number): boolean =>
     containerPlacementMode === "built"
       ? placeBuiltContainer(world, x, y)
       : placeSite(world, "container", x, y);
-  if (containerPlacer) {
-    // learned candidate first; jitter locally if the exact tile is invalid
-    const c = containerPlacer();
-    for (let tries = 0; tries < 30; tries++) {
-      const x = Math.max(1, Math.min(48, c.x + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
-      const y = Math.max(1, Math.min(48, c.y + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+  const placed: { x: number; y: number }[] = world.containerPositions ?? [];
+  const wanted = containerPlacer ? containerPlacer(need) : [];
+  for (let i = 0; i < need; i++) {
+    let ok = false;
+    if (wanted[i]) {
+      // learned candidate first; jitter locally if the exact tile is invalid
+      for (let tries = 0; tries < 30 && !ok; tries++) {
+        const x = Math.max(1, Math.min(48,
+          wanted[i].x + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+        const y = Math.max(1, Math.min(48,
+          wanted[i].y + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+        if (tryPlace(x, y)) {
+          placed.push({ x, y });
+          ok = true;
+        }
+      }
+    }
+    for (let tries = 0; tries < 200 && !ok; tries++) {
+      const x = 1 + Math.floor(Math.random() * 48);
+      const y = 1 + Math.floor(Math.random() * 48);
       if (tryPlace(x, y)) {
-        world.containerPos = { x, y };
-        return;
+        placed.push({ x, y });
+        ok = true;
       }
     }
   }
-  for (let tries = 0; tries < 200; tries++) {
-    const x = 1 + Math.floor(Math.random() * 48);
-    const y = 1 + Math.floor(Math.random() * 48);
-    if (tryPlace(x, y)) {
-      world.containerPos = { x, y };
-      return;
-    }
-  }
+  world.containerPositions = placed;
 }
 
 // A USER build order: place a construction site of `type` at (x,y).
