@@ -49,7 +49,7 @@ export class PlacementEvolver {
   constructor(readonly room: string, opts: { readonly?: boolean } = {}) {
     this.readonly_ = !!opts.readonly;
     this.reload();
-    if (!this.readonly_) this.loadHistory();
+    this.loadHistory();   // readers need it too: smoothedBest uses history
   }
 
   reload(): void {
@@ -145,7 +145,11 @@ export class PlacementEvolver {
     } else {
       pool.push({ x: pos.x, y: pos.y, fitness, visits: 1 });
     }
-    pool.sort((a, b) => b.fitness - a.fitness);
+    // Rank by a visit-penalized score (LCB): a lucky single-visit fluke
+    // cannot outrank a repeatedly-validated position (winner's curse fix --
+    // observed live: v1 newcomers kept leapfrogging the champion).
+    const lcb = (e: PlacementElite) => e.fitness - 8 / Math.sqrt(e.visits);
+    pool.sort((a, b) => lcb(b) - lcb(a));
     if (pool.length > POOL_SIZE) pool.length = POOL_SIZE;
     this.save();
     try {
@@ -157,5 +161,31 @@ export class PlacementEvolver {
 
   best(stage: number): PlacementElite | null {
     return (this.stages[stage] ?? [])[0] ?? null;
+  }
+
+  // The LEARNED ANSWER: argmax of the kernel-smoothed fitness map over the
+  // full trial history, requiring real evidence (several nearby trials) --
+  // far more noise-robust than any single elite entry.
+  smoothedBest(stage: number): { x: number; y: number; mean: number } | null {
+    const trials = (this.history[stage] ?? []).slice(-HISTORY_TAIL);
+    if (trials.length < 12) return null;
+    const inv2s2 = 1 / (2 * KERNEL_SIGMA * KERNEL_SIGMA);
+    let best: { x: number; y: number; mean: number } | null = null;
+    for (let x = 1; x <= 48; x++) {
+      for (let y = 1; y <= 48; y++) {
+        let wsum = 0, fsum = 0;
+        for (const t of trials) {
+          const d2 = (x - t.x) ** 2 + (y - t.y) ** 2;
+          if (d2 > 9 * KERNEL_SIGMA * KERNEL_SIGMA) continue;
+          const w = Math.exp(-d2 * inv2s2);
+          wsum += w;
+          fsum += w * t.f;
+        }
+        if (wsum < 2.5) continue;    // demand real evidence
+        const mean = fsum / wsum;
+        if (!best || mean > best.mean) best = { x, y, mean };
+      }
+    }
+    return best;
   }
 }

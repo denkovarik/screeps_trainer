@@ -150,17 +150,21 @@ export class TrainingRun {
                                              { readonly: this.placeReadonly });
     // Round control: frozen stages exploit their learned best; the round's
     // exploring stage(s) search.
+    const learnedSpot = (stage: number) => {
+      const s = this.placeEvolver.smoothedBest(stage);
+      if (s) return { x: s.x, y: s.y };
+      const b = this.placeEvolver.best(stage);
+      return b ? { x: b.x, y: b.y } : this.placeEvolver.candidate(stage);
+    };
     setContainerPlacer((stage) => {
       if (this.placeReadonly) {
         if (stage === 1) this.placeEvolver.reload();   // fresh state per episode
-        const b = this.placeEvolver.best(stage);
-        return b ? { x: b.x, y: b.y } : this.placeEvolver.candidate(stage);
+        return learnedSpot(stage);
       }
       if (ROUND_EXPLORING[PLACEMENT_ROUND].includes(stage)) {
         return this.placeEvolver.candidate(stage);
       }
-      const b = this.placeEvolver.best(stage);
-      return b ? { x: b.x, y: b.y } : this.placeEvolver.candidate(stage);
+      return learnedSpot(stage);
     });
     // Training-only: containers materialize fully built (positions in USE
     // are the thing under optimization). Real play still builds sites.
