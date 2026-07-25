@@ -41,10 +41,14 @@ const policies: Policies = {
 
 // epsilon ~0: creeps act greedily on their trained tables; freezeHarvester
 // keeps the flagship policy from drifting mid-experiment.
+const evalMode = argv.includes("--eval");
+
 const run = new TrainingRun(roomArg, episodes, maxTicks, policies, 0.05,
                             false, true);
-run.placeEvolver.round = process.env.PLACE_ROUND ?? "1";
-run.placeEvolver.save();   // the showcase's progress line shows the round live
+if (!evalMode) {
+  run.placeEvolver.round = process.env.PLACE_ROUND ?? "1";
+  run.placeEvolver.save(); // the showcase's progress line shows the round live
+}
 
 import { writeProgress } from "./place.js";
 const ROUND_INDEX: Record<string, number> =
@@ -57,7 +61,17 @@ const progress = (done = false) => writeProgress(run.placeEvolver.room, {
 progress();
 const t0 = Date.now();
 let lastLog = 0;
+// --eval: measure the CURRENT learned layout (run with PLACE_READONLY=1
+// PLACE_EVAL=1) -- N greedy episodes, report mean +/- sd of wealth/tick.
+const evalFits: number[] = [];
+
 run.onEpisodeEnd = () => {
+  if (evalMode) {
+    const w = run.env.world;
+    evalFits.push((w.energyDelivered + w.energyUpgraded + w.builtValue)
+                  / Math.max(1, w.tick));
+    return;
+  }
   progress();
   const ep = run.episode;
   if (ep - lastLog >= 25 || ep >= episodes) {
@@ -73,6 +87,14 @@ run.onEpisodeEnd = () => {
   }
 };
 while (!run.finished) run.tick();
-progress(true);
-console.log(`done: ${episodes} episodes in ${((Date.now() - t0) / 1000).toFixed(0)}s; ` +
-            `placement state saved for room (creep policies NOT saved -- by design)`);
+if (evalMode) {
+  const n = evalFits.length;
+  const mean = evalFits.reduce((a, b) => a + b, 0) / Math.max(1, n);
+  const sd = Math.sqrt(evalFits.reduce((a, b) => a + (b - mean) ** 2, 0)
+                       / Math.max(1, n - 1));
+  console.log(`EVAL n=${n} mean=${mean.toFixed(3)} sd=${sd.toFixed(3)}`);
+} else {
+  progress(true);
+  console.log(`done: ${episodes} episodes in ${((Date.now() - t0) / 1000).toFixed(0)}s; ` +
+              `placement state saved for room (creep policies NOT saved -- by design)`);
+}

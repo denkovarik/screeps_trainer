@@ -107,6 +107,7 @@ export class TrainingRun {
   evolver = new BodyEvolver();
   placeEvolver!: PlacementEvolver;
   placeReadonly = false;
+  private jointPlan: { x: number; y: number }[] | null = null;
   lastEpisode: EpisodeStats | null = null;
   history: EpisodeStats[] = [];
   onEpisodeEnd: ((s: EpisodeStats) => void) | null = null;
@@ -151,7 +152,10 @@ export class TrainingRun {
     this.freezeHarvester = freezeHarvester;
     // Placement evolution is PER ROOM (learned spots don't transfer between
     // room geometries): the room name keys the persisted elite pool.
-    const roomKey = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
+    // PLACE_KEY isolates learning state (e.g. experiment arms) without
+    // touching the room's main pools.
+    const roomKey = process.env.PLACE_KEY
+      ?? path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
     // READ-ONLY (the viewer's showcase): replay the headless trainer's
     // current learned placements, reloading them each episode; never write.
     this.placeReadonly = process.env.PLACE_READONLY === "1";
@@ -189,12 +193,34 @@ export class TrainingRun {
         }
         // alternate: even episodes replay the reigning BEST layout, odd
         // episodes replay the trainer's MOST RECENT trial -- so the human
-        // sees both the answer-so-far and the live exploration.
-        if (this.episode % 2 === 1) {
+        // sees both the answer-so-far and the live exploration. (PLACE_EVAL
+        // wants pure best-layout measurements: no alternation.)
+        if (process.env.PLACE_EVAL !== "1" && this.episode % 2 === 1) {
           const latest = this.placeEvolver.latestTrial(stage);
           if (latest) return latest;
         }
         return learnedSpot(stage);
+      }
+      // Diverse joint seeding (anti greedy-lock-in): a fraction of joint
+      // episodes try a HYPOTHESIS layout built from distinct surrogate
+      // peaks, so joint search compares basins instead of only polishing
+      // the greedy-built pair. PLACE_SEED_JOINT=0 disables (experiments).
+      if (ROUND.joint && stage === ROUND.exploring[0]) {
+        this.jointPlan = null;
+        if ((process.env.PLACE_SEED_JOINT ?? "1") === "1" && Math.random() < 0.25) {
+          const plan: { x: number; y: number }[] = [];
+          for (const s of ROUND.exploring) {
+            const peaks = this.placeEvolver.topPeaks(s, 3, 8);
+            if (peaks.length) {
+              plan.push(peaks[Math.floor(Math.random() * peaks.length)]);
+            }
+          }
+          if (plan.length === ROUND.exploring.length) this.jointPlan = plan;
+        }
+      }
+      if (this.jointPlan && ROUND.exploring.includes(stage)) {
+        return this.jointPlan[ROUND.exploring.indexOf(stage)]
+          ?? this.placeEvolver.candidate(stage);
       }
       if (ROUND_EXPLORING[PLACEMENT_ROUND].includes(stage)) {
         return this.placeEvolver.candidate(stage);

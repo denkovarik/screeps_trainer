@@ -204,14 +204,12 @@ export class PlacementEvolver {
     return (this.stages[stage] ?? [])[0] ?? null;
   }
 
-  // The LEARNED ANSWER: argmax of the kernel-smoothed fitness map over the
-  // full trial history, requiring real evidence (several nearby trials) --
-  // far more noise-robust than any single elite entry.
-  smoothedBest(stage: number): { x: number; y: number; mean: number } | null {
+  // Kernel-smoothed fitness estimate at every evidenced cell.
+  private meanGrid(stage: number): { x: number; y: number; mean: number }[] {
     const trials = (this.history[stage] ?? []).slice(-HISTORY_TAIL);
-    if (trials.length < 12) return null;
+    if (trials.length < 12) return [];
     const inv2s2 = 1 / (2 * KERNEL_SIGMA * KERNEL_SIGMA);
-    let best: { x: number; y: number; mean: number } | null = null;
+    const cells: { x: number; y: number; mean: number }[] = [];
     for (let x = 1; x <= 48; x++) {
       for (let y = 1; y <= 48; y++) {
         let wsum = 0, fsum = 0;
@@ -223,10 +221,35 @@ export class PlacementEvolver {
           fsum += w * t.f;
         }
         if (wsum < 2.5) continue;    // demand real evidence
-        const mean = fsum / wsum;
-        if (!best || mean > best.mean) best = { x, y, mean };
+        cells.push({ x, y, mean: fsum / wsum });
       }
     }
+    return cells;
+  }
+
+  // The LEARNED ANSWER: argmax of the smoothed map -- far more noise-robust
+  // than any single elite entry.
+  smoothedBest(stage: number): { x: number; y: number; mean: number } | null {
+    let best: { x: number; y: number; mean: number } | null = null;
+    for (const c of this.meanGrid(stage)) {
+      if (!best || c.mean > best.mean) best = c;
+    }
     return best;
+  }
+
+  // DISTINCT high-fitness basins (greedy peak picking with a separation
+  // constraint) -- the antidote to greedy lock-in: joint rounds seed
+  // hypothesis layouts from combinations of these instead of only
+  // polishing the greedy-built answer's neighborhood.
+  topPeaks(stage: number, k = 3, minDist = 8): Pos[] {
+    const cells = this.meanGrid(stage).sort((a, b) => b.mean - a.mean);
+    const peaks: Pos[] = [];
+    for (const c of cells) {
+      if (peaks.length >= k) break;
+      if (peaks.every(p => (p.x - c.x) ** 2 + (p.y - c.y) ** 2 >= minDist * minDist)) {
+        peaks.push({ x: c.x, y: c.y });
+      }
+    }
+    return peaks;
   }
 }
