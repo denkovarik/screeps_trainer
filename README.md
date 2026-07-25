@@ -76,6 +76,13 @@ reward, and evaluation. Create new entry points with `write_file`
 Every layout decision is the team's; the only constants are version
 control (auto-commit/rollback) and measurement before belief.
 
+## This trainer is the DEV environment (the human's decreed pipeline)
+
+Implement here first; deploy to the main server only what already worked
+here. The sim iterates in seconds — the real server takes minutes per lap
+and is where PROVEN changes go, not experiments. `trainer` (dev) →
+`main server` (test) is the promotion path for every new mechanic.
+
 ## The workflow that works (test-first, like everything else)
 
 1. State your hypothesis and PASS criterion ("raising CONTROLLER_WEIGHT to
