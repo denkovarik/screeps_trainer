@@ -64,6 +64,18 @@ minimal creeps.
 Room snapshots live in `rooms/` (`W3N4.live.json` = latest live capture).
 Trained tables persist in `policies/`.
 
+## Architecture is YOURS to decide
+
+Full control means structural control, not just parameter tweaks. Valid
+moves include: keep ONE general trainer and swap fitness functions per
+role; or FORK specialized trainers — a harvester trainer, an upgrader
+trainer, later an attack-creep trainer — each with its own entry point,
+reward, and evaluation. Create new entry points with `write_file`
+(e.g. `src/rl/train_harvester.ts`) and execute them with
+`trainer_run {"script": "src/rl/train_harvester.ts", "args": [...]}`.
+Every layout decision is the team's; the only constants are version
+control (auto-commit/rollback) and measurement before belief.
+
 ## The workflow that works (test-first, like everything else)
 
 1. State your hypothesis and PASS criterion ("raising CONTROLLER_WEIGHT to
