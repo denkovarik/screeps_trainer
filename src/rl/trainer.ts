@@ -14,10 +14,18 @@ import {
   stateNames, vocabFor, type ResetOptions,
 } from "./env.js";
 import { BodyEvolver } from "./evolve.js";
+import { PlacementEvolver } from "./place.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import { setContainerPlacer, setContainerPlacementMode } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
+
+// An episode judges a container position only if it ran at least this long.
+// In training the container appears PRE-BUILT (the human's shortcut: we
+// optimize the position in USE, not the build process), so episodes are
+// informative early -- the floor just filters out degenerate stubs.
+const PLACEMENT_MIN_TICKS = 800;
 
 export type EpisodeStats = {
   episode: number;
@@ -73,6 +81,7 @@ export class TrainingRun {
   // The gene pool persists across EPISODES (that's the whole point);
   // train.ts seeds it from policies/bodies.json on --continue.
   evolver = new BodyEvolver();
+  placeEvolver!: PlacementEvolver;
   lastEpisode: EpisodeStats | null = null;
   history: EpisodeStats[] = [];
   onEpisodeEnd: ((s: EpisodeStats) => void) | null = null;
@@ -115,6 +124,14 @@ export class TrainingRun {
               epsilon0 = 1.0, solo = false, freezeHarvester = false) {
     this.solo = solo;
     this.freezeHarvester = freezeHarvester;
+    // Placement evolution is PER ROOM (learned spots don't transfer between
+    // room geometries): the room name keys the persisted elite pool.
+    const roomKey = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
+    this.placeEvolver = new PlacementEvolver(roomKey);
+    setContainerPlacer(() => this.placeEvolver.candidate());
+    // Training-only: the container materializes fully built (position in
+    // USE is the thing under optimization). Real play still builds sites.
+    setContainerPlacementMode("built");
     this.env = new HarvesterEnv(roomPath, maxTicks);
     this.agent = policies.harvester ?? new QLearner(NUM_STATES, NUM_ACTIONS);
     this.upgrader = policies.upgrader ?? new QLearner(NUM_STATES, UPGRADER_NUM_ACTIONS);
@@ -261,6 +278,17 @@ export class TrainingRun {
         };
         this.history.push(this.lastEpisode);
         this.onEpisodeEnd?.(this.lastEpisode);
+        // Placement fitness: only episodes long enough for the container to
+        // be BUILT AND USED are informative (the human's requirement) --
+        // short curriculum episodes train creeps but don't judge positions.
+        {
+          const w = this.env.world;
+          if (w.containerPos && w.tick >= PLACEMENT_MIN_TICKS) {
+            const fitness = (w.energyDelivered + w.energyUpgraded + w.builtValue)
+              / Math.max(1, w.tick);
+            this.placeEvolver.report(w.containerPos.x, w.containerPos.y, fitness);
+          }
+        }
         this.episode++;
         this.epsilon = Math.max(this.epsilonMin, this.epsilon * this.epsilonDecay);
         if (this.episode > this.episodes) this.finished = true;

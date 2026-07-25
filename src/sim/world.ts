@@ -120,6 +120,9 @@ export type World = {
   constructionSites: SimSite[];
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
+  // Where this episode's auto-container landed -- the placement-evolution
+  // genome under trial; fitness is reported against it at episode end.
+  containerPos?: { x: number; y: number };
   spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
   creepSeq: number;                     // id counter for spawned creeps
   // Dropped energy on the ground (dying creeps' cargo); decays like the
@@ -387,14 +390,64 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
 // is RANDOM for now -- deliberately: random placement is the baseline the
 // trainer will later learn to beat, making WHERE the trainable variable.
 // Builders already spawn once a site exists; that machinery is untouched.
+// Pluggable placement brain: when training sets a placer, IT chooses the
+// candidate tile (learned placement); otherwise the position is random --
+// the baseline the learner must beat.
+export let containerPlacer: (() => { x: number; y: number }) | null = null;
+export function setContainerPlacer(fn: (() => { x: number; y: number }) | null): void {
+  containerPlacer = fn;
+}
+
+// Placement-training shortcut (the human's call): the build PROCESS is not
+// what we're optimizing, the position in USE is. In "built" mode the
+// container appears fully constructed at placement time, so every episode
+// measures the position's value from tick 0 with no builder-path noise.
+export let containerPlacementMode: "site" | "built" = "site";
+export function setContainerPlacementMode(mode: "site" | "built"): void {
+  containerPlacementMode = mode;
+}
+
+function placeBuiltContainer(world: World, x: number, y: number): boolean {
+  if (!inBounds(x, y)) return false;
+  if (world.nav[idx(x, y)] === 1) return false;
+  if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
+  if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
+  const id = `auto-container-${x}-${y}`;
+  world.room.structures.push({ id, type: "container", x, y, hits: 0 });
+  world.structureEnergy.set(id, {
+    energy: 0,
+    capacity: defaultEnergyCapacity("container"),
+  });
+  return true;
+}
+
 export function autoPlaceContainer(world: World): void {
   if (world.controllerLevel < 2) return;
   if (world.room.structures.some(s => s.type === "container")) return;
   if (world.constructionSites.some(s => s.type === "container")) return;
+  const tryPlace = (x: number, y: number): boolean =>
+    containerPlacementMode === "built"
+      ? placeBuiltContainer(world, x, y)
+      : placeSite(world, "container", x, y);
+  if (containerPlacer) {
+    // learned candidate first; jitter locally if the exact tile is invalid
+    const c = containerPlacer();
+    for (let tries = 0; tries < 30; tries++) {
+      const x = Math.max(1, Math.min(48, c.x + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+      const y = Math.max(1, Math.min(48, c.y + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+      if (tryPlace(x, y)) {
+        world.containerPos = { x, y };
+        return;
+      }
+    }
+  }
   for (let tries = 0; tries < 200; tries++) {
     const x = 1 + Math.floor(Math.random() * 48);
     const y = 1 + Math.floor(Math.random() * 48);
-    if (placeSite(world, "container", x, y)) return;
+    if (tryPlace(x, y)) {
+      world.containerPos = { x, y };
+      return;
+    }
   }
 }
 
