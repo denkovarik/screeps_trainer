@@ -51,11 +51,15 @@ if (!evalMode) {
 }
 
 import { writeProgress } from "./place.js";
-const ROUND_INDEX: Record<string, number> =
-  { "1": 1, "2": 2, "joint": 3, "joint2": 3, "3": 4, "joint3": 5 };
+// ladder order: 1, 2, joint2, 3, joint3, 4, joint4, 5, joint5  (9 rounds)
+const LADDER = ["1", "2", "joint2", "3", "joint3", "4", "joint4", "5", "joint5"];
+const ROUND_INDEX: Record<string, number> = Object.fromEntries(
+  LADDER.map((r, i) => [r, i + 1]));
+ROUND_INDEX["joint"] = ROUND_INDEX["joint2"];
 const roundName = process.env.PLACE_ROUND ?? "1";
 const progress = (done = false) => writeProgress(run.placeEvolver.room, {
-  round: roundName, roundIndex: ROUND_INDEX[roundName] ?? 1, roundsTotal: 5,
+  round: roundName, roundIndex: ROUND_INDEX[roundName] ?? 1,
+  roundsTotal: LADDER.length,
   episode: Math.min(run.episode, episodes), episodes, at: Date.now(), done,
 });
 progress();

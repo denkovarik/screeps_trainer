@@ -27,23 +27,26 @@ import type { TrainInfo } from "../shared.js";
 // human's shortcut: we optimize positions in USE, not the build process).
 const PLACEMENT_MIN_WINDOW = 600;
 
-// The human's 5-round protocol (PLACE_ROUND env var selects the round; the
-// per-room pools PERSIST across rounds so nothing retrains from scratch):
-//   1      -- one container only; learn its position.
-//   2      -- c1 FROZEN at its learned best; learn c2's position.
-//   joint2 -- c1+c2 both at start, both pools evolve together.
-//   3      -- c1+c2 FROZEN; learn c3's position.
-//   joint3 -- all three at start, all pools evolve together.
+// The human's greedy-then-joint ladder, generated up to the game's max of
+// FIVE containers (PLACE_ROUND selects the round; per-room pools PERSIST
+// across rounds so nothing retrains from scratch):
+//   k       -- containers 1..k-1 FROZEN at their learned bests; learn ck.
+//   jointk  -- all k at start; all k pools evolve together.
 // ("joint" stays as an alias for joint2.)
+export const MAX_CONTAINERS = 5;
 const ROUND_DEFS: Record<string, { target: number; exploring: number[];
-                                    joint: boolean }> = {
-  "1":      { target: 1, exploring: [1],        joint: false },
-  "2":      { target: 2, exploring: [2],        joint: false },
-  "joint":  { target: 2, exploring: [1, 2],     joint: true },
-  "joint2": { target: 2, exploring: [1, 2],     joint: true },
-  "3":      { target: 3, exploring: [3],        joint: false },
-  "joint3": { target: 3, exploring: [1, 2, 3],  joint: true },
-};
+                                    joint: boolean }> = {};
+for (let k = 1; k <= MAX_CONTAINERS; k++) {
+  ROUND_DEFS[String(k)] = { target: k, exploring: [k], joint: false };
+  if (k >= 2) {
+    ROUND_DEFS["joint" + k] = {
+      target: k,
+      exploring: Array.from({ length: k }, (_, i) => i + 1),
+      joint: true,
+    };
+  }
+}
+ROUND_DEFS["joint"] = ROUND_DEFS["joint2"];
 const PLACEMENT_ROUND = process.env.PLACE_ROUND || "1";
 const ROUND = ROUND_DEFS[PLACEMENT_ROUND] ?? ROUND_DEFS["1"];
 const ROUND_EXPLORING: Record<string, number[]> =
