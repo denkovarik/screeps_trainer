@@ -43,6 +43,7 @@ const randPos = (): Pos => ({ x: clamp(1 + Math.random() * 47), y: clamp(1 + Mat
 export class PlacementEvolver {
   stages: Record<number, PlacementElite[]> = {};
   trials = 0;
+  round = "";            // which protocol round produced the latest state
   readonly readonly_: boolean;
   private history: Record<number, Trial[]> = {};
 
@@ -52,14 +53,28 @@ export class PlacementEvolver {
     this.loadHistory();   // readers need it too: smoothedBest uses history
   }
 
+  // Readers refresh recent history cheaply (tail only) for latestTrial.
+  reloadHistoryTail(): void {
+    this.history = {};
+    this.loadHistory();
+  }
+
   reload(): void {
     try {
       const saved = JSON.parse(fs.readFileSync(stateFile(this.room), "utf8"));
       this.stages = saved.stages ?? {};
       this.trials = saved.trials ?? 0;
+      if (saved.round) this.round = saved.round;
     } catch {
       /* fresh room */
     }
+  }
+
+  // The most recent trial for a stage -- lets the showcase replay what the
+  // trainer JUST tried, not only the reigning best.
+  latestTrial(stage: number): Pos | null {
+    const h = this.history[stage];
+    return h && h.length ? { x: h[h.length - 1].x, y: h[h.length - 1].y } : null;
   }
 
   private loadHistory(): void {
@@ -81,7 +96,8 @@ export class PlacementEvolver {
     if (this.readonly_) return;
     fs.mkdirSync(path.dirname(stateFile(this.room)), { recursive: true });
     fs.writeFileSync(stateFile(this.room), JSON.stringify(
-      { room: this.room, trials: this.trials, stages: this.stages }, null, 1));
+      { room: this.room, round: this.round, trials: this.trials,
+        stages: this.stages }, null, 1));
   }
 
   // Surrogate: kernel-smoothed fitness estimate + uncertainty over the grid.

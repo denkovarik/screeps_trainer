@@ -43,6 +43,8 @@ const policies: Policies = {
 // keeps the flagship policy from drifting mid-experiment.
 const run = new TrainingRun(roomArg, episodes, maxTicks, policies, 0.05,
                             false, true);
+run.placeEvolver.round = process.env.PLACE_ROUND ?? "1";
+run.placeEvolver.save();   // the showcase's progress line shows the round live
 const t0 = Date.now();
 let lastLog = 0;
 run.onEpisodeEnd = () => {

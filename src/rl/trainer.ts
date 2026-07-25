@@ -158,7 +158,21 @@ export class TrainingRun {
     };
     setContainerPlacer((stage) => {
       if (this.placeReadonly) {
-        if (stage === 1) this.placeEvolver.reload();   // fresh state per episode
+        if (stage === 1) {
+          this.placeEvolver.reload();                 // fresh state per episode
+          this.placeEvolver.reloadHistoryTail();
+          // show every container the learning knows about
+          const known = Object.keys(this.placeEvolver.stages)
+            .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
+          setContainerTarget(Math.max(1, ...known));
+        }
+        // alternate: even episodes replay the reigning BEST layout, odd
+        // episodes replay the trainer's MOST RECENT trial -- so the human
+        // sees both the answer-so-far and the live exploration.
+        if (this.episode % 2 === 1) {
+          const latest = this.placeEvolver.latestTrial(stage);
+          if (latest) return latest;
+        }
         return learnedSpot(stage);
       }
       if (ROUND_EXPLORING[PLACEMENT_ROUND].includes(stage)) {
@@ -372,7 +386,9 @@ export class TrainingRun {
     const now = Date.now();
     if (now - this.placeInfoAt > 5000) {
       if (this.placeReadonly) this.placeEvolver.reload();
-      const parts: string[] = [`${this.placeEvolver.trials} trials`];
+      const parts: string[] = [];
+      if (this.placeEvolver.round) parts.push(`round ${this.placeEvolver.round}`);
+      parts.push(`${this.placeEvolver.trials} trials`);
       for (const s of [1, 2]) {
         const pool = this.placeEvolver.stages[s] ?? [];
         const b = pool[0];
