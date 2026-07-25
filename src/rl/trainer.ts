@@ -177,10 +177,14 @@ export class TrainingRun {
           if (prog && !prog.done && Date.now() - prog.at < 60_000
               && ROUND_TARGET[prog.round] !== undefined) {
             setContainerTarget(ROUND_TARGET[prog.round]);
+            // mirror the round's timing too: only round 1 staggers; all
+            // later rounds place every container at the episode start
+            setContainerSpacing(prog.round === "1" ? 1000 : 0);
           } else {
             const known = Object.keys(this.placeEvolver.stages)
               .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
             setContainerTarget(Math.max(1, ...known));
+            setContainerSpacing(0);
           }
         }
         // alternate: even episodes replay the reigning BEST layout, odd
