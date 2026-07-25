@@ -311,7 +311,9 @@ function updateStatsTable() {
   ];
   const ti = snapshot.trainInfo;
   if (ti) {
-    rows.push(["training", ti.mode === "training"
+    rows.push(["training", ti.mode === "showcase"
+      ? "showcase — replaying learned placements"
+      : ti.mode === "training"
       ? `episode ${ti.episode}/${ti.episodes}, ε ${ti.epsilon.toFixed(2)}` +
         (ti.sprinting ? " — ⏩ fast-forward (next showcase soon)" : " — 🎬 showcased episode")
       : "done — greedy policy"]);
@@ -1358,7 +1360,9 @@ function connect() {
       if (ti) {
         trainEl.style.display = "";
         const creeps = ti.creeps !== undefined ? ` · creeps ${ti.creeps}` : "";
-        trainEl.textContent = ti.mode === "training"
+        trainEl.textContent = ti.mode === "showcase"
+          ? `📺 SHOWCASE — replaying learned placements (training runs headless)${creeps}`
+          : ti.mode === "training"
           ? `🎓 TRAINING ep ${ti.episode}/${ti.episodes} · ε ${ti.epsilon.toFixed(2)}${creeps} · last reward ${ti.lastReward}`
           : `🏆 TRAINED — greedy policy${creeps}`;
       } else {

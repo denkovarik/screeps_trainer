@@ -89,7 +89,7 @@ export type SimSourceState = {
 };
 
 export type TrainInfo = {
-  mode: "training" | "greedy";
+  mode: "training" | "greedy" | "showcase";
   episode: number;
   episodes: number;
   epsilon: number;

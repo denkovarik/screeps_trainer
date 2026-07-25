@@ -364,7 +364,8 @@ export class TrainingRun {
 
   info(): TrainInfo {
     return {
-      mode: this.finished ? "greedy" : "training",
+      mode: this.placeReadonly ? "showcase"
+        : this.finished ? "greedy" : "training",
       episode: Math.min(this.episode, this.episodes),
       episodes: this.episodes,
       epsilon: this.finished ? 0 : this.epsilon,
