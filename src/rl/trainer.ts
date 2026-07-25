@@ -18,14 +18,15 @@ import { PlacementEvolver } from "./place.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
-import { setContainerPlacer, setContainerPlacementMode } from "../sim/world.js";
+import { setContainerPlacer, setContainerPlacementMode, setContainerTarget } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
 
-// An episode judges a container position only if it ran at least this long.
-// In training the container appears PRE-BUILT (the human's shortcut: we
-// optimize the position in USE, not the build process), so episodes are
-// informative early -- the floor just filters out degenerate stubs.
-const PLACEMENT_MIN_TICKS = 800;
+// A placement is judged by the wealth-throughput window it created (from
+// its placement to the next placement or episode end); windows shorter than
+// this are too noisy to count. Containers appear PRE-BUILT in training (the
+// human's shortcut: we optimize positions in USE, not the build process).
+const PLACEMENT_MIN_WINDOW = 600;
+const CONTAINERS_MAX = 2;
 
 export type EpisodeStats = {
   episode: number;
@@ -128,10 +129,15 @@ export class TrainingRun {
     // room geometries): the room name keys the persisted elite pool.
     const roomKey = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
     this.placeEvolver = new PlacementEvolver(roomKey);
-    setContainerPlacer((count) => this.placeEvolver.candidate(count));
+    // Curriculum staging: frozen stages exploit their learned best; the
+    // current explore-stage searches. Which stage explores is data-driven
+    // (enough judged trials freezes a stage), so it survives restarts.
+    setContainerPlacer((stage) =>
+      this.placeEvolver.placementFor(stage, CONTAINERS_MAX));
     // Training-only: containers materialize fully built (positions in USE
     // are the thing under optimization). Real play still builds sites.
     setContainerPlacementMode("built");
+    setContainerTarget(this.placeEvolver.exploreStage(CONTAINERS_MAX));
     this.env = new HarvesterEnv(roomPath, maxTicks);
     this.agent = policies.harvester ?? new QLearner(NUM_STATES, NUM_ACTIONS);
     this.upgrader = policies.upgrader ?? new QLearner(NUM_STATES, UPGRADER_NUM_ACTIONS);
@@ -283,11 +289,23 @@ export class TrainingRun {
         // short curriculum episodes train creeps but don't judge positions.
         {
           const w = this.env.world;
-          if (w.containerPositions?.length && w.tick >= PLACEMENT_MIN_TICKS) {
-            const fitness = (w.energyDelivered + w.energyUpgraded + w.builtValue)
-              / Math.max(1, w.tick);
-            this.placeEvolver.report(w.containerPositions, fitness);
+          const placements = w.containerPlacements ?? [];
+          const exploring = this.placeEvolver.exploreStage(CONTAINERS_MAX);
+          for (let i = 0; i < placements.length; i++) {
+            const stage = i + 1;
+            if (stage !== exploring) continue;   // frozen stages aren't re-judged
+            const start = placements[i];
+            const endTick = placements[i + 1]?.tick ?? w.tick;
+            const endWealth = placements[i + 1]?.wealth
+              ?? (w.energyDelivered + w.energyUpgraded + w.builtValue);
+            const dt = endTick - start.tick;
+            if (dt >= PLACEMENT_MIN_WINDOW) {
+              this.placeEvolver.report(stage, { x: start.x, y: start.y },
+                                       (endWealth - start.wealth) / dt);
+            }
           }
+          // advance the curriculum for the next episode if a stage froze
+          setContainerTarget(this.placeEvolver.exploreStage(CONTAINERS_MAX));
         }
         this.episode++;
         this.epsilon = Math.max(this.epsilonMin, this.epsilon * this.epsilonDecay);

@@ -1,21 +1,18 @@
-// Container-placement evolution: learn WHERE the auto-placed containers
-// should go, one episode = one trial (the same shape as body evolution).
+// Sequential container-placement evolution (the human's design): place ONE
+// container, let the colony adapt, then choose the next -- "given what
+// already exists, where is the best NEXT container?" Each stage (1st
+// container, 2nd container, ...) has its OWN elite pool, and each placement
+// is judged only by the wealth-throughput window it created (from its
+// placement until the next placement or episode end) -- clean credit
+// assignment instead of blaming a pair jointly.
 //
-// Genome: a SET of (x, y) tiles -- one per container (the human started
-// with one, then two; the code is count-agnostic). Fitness: the episode's
-// colony wealth throughput per tick. Selection: elite pool; a new episode
-// mutates ONE position of an elite by +/-2 tiles (single-gene mutation
-// keeps credit assignment clean), with a fresh-random fraction. Fitness is
-// a RUNNING AVERAGE across repeat visits because single episodes are noisy.
-//
-// Persistence is PER ROOM (spots don't transfer between room geometries):
-// policies/placement.<room>.json + an append-only .history.jsonl of every
-// trial -- raw data for a heat-map overlay later.
+// Persistence is PER ROOM: policies/placement.<room>.json holds the stage
+// pools; .history.jsonl records every trial (heat-map fuel).
 import fs from "node:fs";
 import path from "node:path";
 
 export type Pos = { x: number; y: number };
-export type PlacementElite = { positions: Pos[]; fitness: number; visits: number };
+export type PlacementElite = { x: number; y: number; fitness: number; visits: number };
 
 const POOL_SIZE = 10;
 const MUTATE_RADIUS = 2;
@@ -32,71 +29,88 @@ function historyFile(room: string): string {
 const clamp = (v: number) => Math.max(1, Math.min(48, Math.round(v)));
 const randPos = (): Pos => ({ x: clamp(1 + Math.random() * 47), y: clamp(1 + Math.random() * 47) });
 
-// (A,B) and (B,A) are the same layout: normalize order before comparing.
-function key(positions: Pos[]): string {
-  return positions.map(p => `${p.x},${p.y}`).sort().join("|");
-}
-
 export class PlacementEvolver {
-  elites: PlacementElite[] = [];
+  stages: Record<number, PlacementElite[]> = {};
   trials = 0;
 
   constructor(readonly room: string) {
     try {
       const saved = JSON.parse(fs.readFileSync(stateFile(room), "utf8"));
-      // older single-position schema is discarded (different experiment)
-      this.elites = (saved.elites ?? []).filter((e: PlacementElite) =>
-        Array.isArray(e.positions));
+      this.stages = saved.stages ?? {};
       this.trials = saved.trials ?? 0;
     } catch {
-      /* fresh room: no saved placement knowledge yet */
+      /* fresh room */
     }
   }
 
   save(): void {
     fs.mkdirSync(path.dirname(stateFile(this.room)), { recursive: true });
     fs.writeFileSync(stateFile(this.room), JSON.stringify(
-      { room: this.room, trials: this.trials, elites: this.elites }, null, 1));
+      { room: this.room, trials: this.trials, stages: this.stages }, null, 1));
   }
 
-  // The next layout to TRY (`count` containers): mutate an elite or explore.
-  candidate(count: number): Pos[] {
-    const usable = this.elites.filter(e => e.positions.length === count);
-    if (usable.length === 0 || Math.random() < FRESH_RATE) {
-      return Array.from({ length: count }, randPos);
-    }
-    const e = usable[Math.floor(Math.random() * usable.length)];
-    const mutated = e.positions.map(p => ({ ...p }));
-    const i = Math.floor(Math.random() * mutated.length);
-    mutated[i] = {
-      x: clamp(mutated[i].x + (Math.random() * 2 - 1) * MUTATE_RADIUS),
-      y: clamp(mutated[i].y + (Math.random() * 2 - 1) * MUTATE_RADIUS),
+  // Where to TRY the stage-th container (1-based): mutate that stage's
+  // elite, or explore fresh.
+  candidate(stage: number): Pos {
+    const pool = this.stages[stage] ?? [];
+    if (pool.length === 0 || Math.random() < FRESH_RATE) return randPos();
+    const e = pool[Math.floor(Math.random() * pool.length)];
+    return {
+      x: clamp(e.x + (Math.random() * 2 - 1) * MUTATE_RADIUS),
+      y: clamp(e.y + (Math.random() * 2 - 1) * MUTATE_RADIUS),
     };
-    return mutated;
   }
 
-  report(positions: Pos[], fitness: number): void {
+  report(stage: number, pos: Pos, fitness: number): void {
     this.trials++;
-    const k = key(positions);
-    const hit = this.elites.find(e => key(e.positions) === k);
+    const pool = (this.stages[stage] ??= []);
+    const hit = pool.find(e => e.x === pos.x && e.y === pos.y);
     if (hit) {
       hit.fitness = (hit.fitness * hit.visits + fitness) / (hit.visits + 1);
       hit.visits++;
     } else {
-      this.elites.push({ positions, fitness, visits: 1 });
+      pool.push({ x: pos.x, y: pos.y, fitness, visits: 1 });
     }
-    this.elites.sort((a, b) => b.fitness - a.fitness);
-    if (this.elites.length > POOL_SIZE) this.elites.length = POOL_SIZE;
+    pool.sort((a, b) => b.fitness - a.fitness);
+    if (pool.length > POOL_SIZE) pool.length = POOL_SIZE;
     this.save();
     try {
       fs.appendFileSync(historyFile(this.room),
-        JSON.stringify({ positions, fitness: Math.round(fitness * 1000) / 1000 }) + "\n");
+        JSON.stringify({ stage, x: pos.x, y: pos.y,
+                         fitness: Math.round(fitness * 1000) / 1000 }) + "\n");
     } catch {
       /* history is best-effort */
     }
   }
 
-  best(): PlacementElite | null {
-    return this.elites[0] ?? null;
+  best(stage: number): PlacementElite | null {
+    return (this.stages[stage] ?? [])[0] ?? null;
+  }
+
+  // Curriculum staging (the human's design): train stage 1 FIRST; once a
+  // stage has enough judged trials it FREEZES at its best and the next
+  // stage starts exploring -- "where is the best second container, GIVEN
+  // the learned first one."
+  static STAGE_TRIALS_TO_FREEZE = 60;
+
+  stageTrials(stage: number): number {
+    return (this.stages[stage] ?? []).reduce((a, e) => a + e.visits, 0);
+  }
+
+  exploreStage(maxStages: number): number {
+    for (let s = 1; s <= maxStages; s++) {
+      if (this.stageTrials(s) < PlacementEvolver.STAGE_TRIALS_TO_FREEZE) return s;
+    }
+    return maxStages;
+  }
+
+  // Frozen stages exploit their best; the exploring stage searches.
+  placementFor(stage: number, maxStages: number): Pos {
+    const exploring = this.exploreStage(maxStages);
+    if (stage < exploring) {
+      const b = this.best(stage);
+      if (b) return { x: b.x, y: b.y };
+    }
+    return this.candidate(stage);
   }
 }
