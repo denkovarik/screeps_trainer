@@ -97,6 +97,7 @@ export class TrainingRun {
   // train.ts seeds it from policies/bodies.json on --continue.
   evolver = new BodyEvolver();
   placeEvolver!: PlacementEvolver;
+  placeReadonly = false;
   lastEpisode: EpisodeStats | null = null;
   history: EpisodeStats[] = [];
   onEpisodeEnd: ((s: EpisodeStats) => void) | null = null;
@@ -142,10 +143,19 @@ export class TrainingRun {
     // Placement evolution is PER ROOM (learned spots don't transfer between
     // room geometries): the room name keys the persisted elite pool.
     const roomKey = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
-    this.placeEvolver = new PlacementEvolver(roomKey);
+    // READ-ONLY (the viewer's showcase): replay the headless trainer's
+    // current learned placements, reloading them each episode; never write.
+    this.placeReadonly = process.env.PLACE_READONLY === "1";
+    this.placeEvolver = new PlacementEvolver(roomKey,
+                                             { readonly: this.placeReadonly });
     // Round control: frozen stages exploit their learned best; the round's
     // exploring stage(s) search.
     setContainerPlacer((stage) => {
+      if (this.placeReadonly) {
+        if (stage === 1) this.placeEvolver.reload();   // fresh state per episode
+        const b = this.placeEvolver.best(stage);
+        return b ? { x: b.x, y: b.y } : this.placeEvolver.candidate(stage);
+      }
       if (ROUND_EXPLORING[PLACEMENT_ROUND].includes(stage)) {
         return this.placeEvolver.candidate(stage);
       }
@@ -313,7 +323,7 @@ export class TrainingRun {
         // Placement fitness: only episodes long enough for the container to
         // be BUILT AND USED are informative (the human's requirement) --
         // short curriculum episodes train creeps but don't judge positions.
-        {
+        if (!this.placeReadonly) {
           const w = this.env.world;
           const placements = w.containerPlacements ?? [];
           const exploring = ROUND_EXPLORING[PLACEMENT_ROUND];
