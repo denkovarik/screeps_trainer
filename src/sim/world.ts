@@ -378,7 +378,24 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     });
   }
 
+  autoPlaceContainer(world);
   return world;
+}
+
+// The human's experiment (2026-07-25): once the controller reaches level 2,
+// the room auto-places exactly ONE container construction site. The position
+// is RANDOM for now -- deliberately: random placement is the baseline the
+// trainer will later learn to beat, making WHERE the trainable variable.
+// Builders already spawn once a site exists; that machinery is untouched.
+export function autoPlaceContainer(world: World): void {
+  if (world.controllerLevel < 2) return;
+  if (world.room.structures.some(s => s.type === "container")) return;
+  if (world.constructionSites.some(s => s.type === "container")) return;
+  for (let tries = 0; tries < 200; tries++) {
+    const x = 1 + Math.floor(Math.random() * 48);
+    const y = 1 + Math.floor(Math.random() * 48);
+    if (placeSite(world, "container", x, y)) return;
+  }
 }
 
 // A USER build order: place a construction site of `type` at (x,y).
@@ -687,6 +704,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
           world.controllerProgress -= RCL_PROGRESS[world.controllerLevel];
           world.controllerLevel++;
           world.room.controller.level = world.controllerLevel;
+          autoPlaceContainer(world);
         }
         break;
       }
