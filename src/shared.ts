@@ -90,6 +90,7 @@ export type SimSourceState = {
 
 export type TrainInfo = {
   mode: "training" | "greedy" | "showcase";
+  placement?: string; // placement-learning progress summary
   episode: number;
   episodes: number;
   epsilon: number;

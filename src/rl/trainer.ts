@@ -362,6 +362,32 @@ export class TrainingRun {
     }
   }
 
+  private placeInfoCache = "";
+  private placeInfoAt = 0;
+
+  // Placement-learning progress, formatted for the viewer's status line.
+  // In showcase mode this re-reads the headless trainer's state file every
+  // few seconds so the human watches the learning advance live.
+  private placementProgress(): string {
+    const now = Date.now();
+    if (now - this.placeInfoAt > 5000) {
+      if (this.placeReadonly) this.placeEvolver.reload();
+      const parts: string[] = [`${this.placeEvolver.trials} trials`];
+      for (const s of [1, 2]) {
+        const pool = this.placeEvolver.stages[s] ?? [];
+        const b = pool[0];
+        const visits = pool.reduce((a, e) => a + e.visits, 0);
+        if (b) {
+          parts.push(`c${s}: best (${b.x},${b.y}) f=${b.fitness.toFixed(1)} ` +
+                     `[${visits} judged]`);
+        }
+      }
+      this.placeInfoCache = parts.join(" · ");
+      this.placeInfoAt = now;
+    }
+    return this.placeInfoCache;
+  }
+
   info(): TrainInfo {
     return {
       mode: this.placeReadonly ? "showcase"
@@ -371,6 +397,7 @@ export class TrainingRun {
       epsilon: this.finished ? 0 : this.epsilon,
       lastReward: this.lastEpisode ? Math.round(this.lastEpisode.reward) : 0,
       creeps: this.env.world.creeps.length,
+      placement: this.placementProgress(),
     };
   }
 

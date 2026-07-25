@@ -318,6 +318,7 @@ function updateStatsTable() {
         (ti.sprinting ? " — ⏩ fast-forward (next showcase soon)" : " — 🎬 showcased episode")
       : "done — greedy policy"]);
     rows.push(["last episode reward", String(ti.lastReward)]);
+    if (ti.placement) rows.push(["placement learning", ti.placement]);
   }
   for (const [k, v] of rows) {
     html += `<tr><td>${esc(k)}</td><td colspan="2" class="num">${esc(v)}</td></tr>`;
@@ -1360,8 +1361,9 @@ function connect() {
       if (ti) {
         trainEl.style.display = "";
         const creeps = ti.creeps !== undefined ? ` · creeps ${ti.creeps}` : "";
+        const place = ti.placement ? ` · 📦 ${ti.placement}` : "";
         trainEl.textContent = ti.mode === "showcase"
-          ? `📺 SHOWCASE — replaying learned placements (training runs headless)${creeps}`
+          ? `📺 SHOWCASE — replaying learned placements${creeps}${place}`
           : ti.mode === "training"
           ? `🎓 TRAINING ep ${ti.episode}/${ti.episodes} · ε ${ti.epsilon.toFixed(2)}${creeps} · last reward ${ti.lastReward}`
           : `🏆 TRAINED — greedy policy${creeps}`;
