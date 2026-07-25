@@ -110,6 +110,7 @@ export class TrainingRun {
   evolver = new BodyEvolver();
   placeEvolver!: PlacementEvolver;
   placeReadonly = false;
+  placeLearn = false;
   private jointPlan: { x: number; y: number }[] | null = null;
   lastEpisode: EpisodeStats | null = null;
   history: EpisodeStats[] = [];
@@ -204,6 +205,11 @@ export class TrainingRun {
         }
         return learnedSpot(stage);
       }
+      // EXPLOIT mode (default -- colony training): the learned layout is
+      // simply THERE, so harvesters/transporters/bodies train to best
+      // leverage the containers where they actually are (the human's
+      // co-adaptation loop). Only PLACE_LEARN=1 runs explore/report.
+      if (!this.placeLearn) return learnedSpot(stage);
       // Diverse joint seeding (anti greedy-lock-in): a fraction of joint
       // episodes try a HYPOTHESIS layout built from distinct surrogate
       // peaks, so joint search compares basins instead of only polishing
@@ -233,10 +239,19 @@ export class TrainingRun {
     // Training-only: containers materialize fully built (positions in USE
     // are the thing under optimization). Real play still builds sites.
     setContainerPlacementMode("built");
-    setContainerTarget(ROUND_TARGET[PLACEMENT_ROUND]);
-    // Round 1 has a single container; later rounds place everything at the
-    // episode start (the frozen container is part of the world from tick 0).
-    setContainerSpacing(PLACEMENT_ROUND === "1" ? 1000 : 0);
+    this.placeLearn = process.env.PLACE_LEARN === "1";
+    if (this.placeLearn) {
+      setContainerTarget(ROUND_TARGET[PLACEMENT_ROUND]);
+      // Round 1 has a single container; later rounds place everything at
+      // the episode start (frozen containers are there from tick 0).
+      setContainerSpacing(PLACEMENT_ROUND === "1" ? 1000 : 0);
+    } else if (!this.placeReadonly) {
+      // exploit mode: place every learned container from tick 0
+      const known = Object.keys(this.placeEvolver.stages).map(Number)
+        .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
+      setContainerTarget(known.length ? Math.max(...known) : 0);
+      setContainerSpacing(0);
+    }
     console.log(`[placement] round ${PLACEMENT_ROUND}: exploring stage(s) ` +
       `${ROUND_EXPLORING[PLACEMENT_ROUND].join(",")}; pools carry ` +
       `${Object.entries(this.placeEvolver.stages).map(([s, p]) =>
@@ -391,7 +406,7 @@ export class TrainingRun {
         // Placement fitness: only episodes long enough for the container to
         // be BUILT AND USED are informative (the human's requirement) --
         // short curriculum episodes train creeps but don't judge positions.
-        if (!this.placeReadonly) {
+        if (this.placeLearn && !this.placeReadonly) {
           const w = this.env.world;
           const placements = w.containerPlacements ?? [];
           const exploring = ROUND_EXPLORING[PLACEMENT_ROUND];

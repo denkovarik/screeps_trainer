@@ -42,6 +42,8 @@ const policies: Policies = {
 // epsilon ~0: creeps act greedily on their trained tables; freezeHarvester
 // keeps the flagship policy from drifting mid-experiment.
 const evalMode = argv.includes("--eval");
+// this is THE placement learner: only here does placement explore/report
+if (!evalMode) process.env.PLACE_LEARN = "1";
 
 const run = new TrainingRun(roomArg, episodes, maxTicks, policies, 0.05,
                             false, true);
