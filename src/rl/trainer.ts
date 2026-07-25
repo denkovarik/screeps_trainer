@@ -27,20 +27,29 @@ import type { TrainInfo } from "../shared.js";
 // human's shortcut: we optimize positions in USE, not the build process).
 const PLACEMENT_MIN_WINDOW = 600;
 
-// The human's 3-round protocol (PLACE_ROUND env var selects the round; the
+// The human's 5-round protocol (PLACE_ROUND env var selects the round; the
 // per-room pools PERSIST across rounds so nothing retrains from scratch):
-//   1     -- one container only; learn its position.
-//   2     -- container 1 FROZEN at round-1's best, placed at episode start;
-//            learn container 2's position.
-//   joint -- both containers at start; both pools keep evolving together,
-//            seeded by rounds 1+2, to hunt a better joint configuration.
-type PlacementRound = "1" | "2" | "joint";
-const PLACEMENT_ROUND: PlacementRound =
-  (process.env.PLACE_ROUND as PlacementRound) || "1";
-const ROUND_EXPLORING: Record<PlacementRound, number[]> =
-  { "1": [1], "2": [2], "joint": [1, 2] };
-const ROUND_TARGET: Record<PlacementRound, number> =
-  { "1": 1, "2": 2, "joint": 2 };
+//   1      -- one container only; learn its position.
+//   2      -- c1 FROZEN at its learned best; learn c2's position.
+//   joint2 -- c1+c2 both at start, both pools evolve together.
+//   3      -- c1+c2 FROZEN; learn c3's position.
+//   joint3 -- all three at start, all pools evolve together.
+// ("joint" stays as an alias for joint2.)
+const ROUND_DEFS: Record<string, { target: number; exploring: number[];
+                                    joint: boolean }> = {
+  "1":      { target: 1, exploring: [1],        joint: false },
+  "2":      { target: 2, exploring: [2],        joint: false },
+  "joint":  { target: 2, exploring: [1, 2],     joint: true },
+  "joint2": { target: 2, exploring: [1, 2],     joint: true },
+  "3":      { target: 3, exploring: [3],        joint: false },
+  "joint3": { target: 3, exploring: [1, 2, 3],  joint: true },
+};
+const PLACEMENT_ROUND = process.env.PLACE_ROUND || "1";
+const ROUND = ROUND_DEFS[PLACEMENT_ROUND] ?? ROUND_DEFS["1"];
+const ROUND_EXPLORING: Record<string, number[]> =
+  Object.fromEntries(Object.entries(ROUND_DEFS).map(([k, v]) => [k, v.exploring]));
+const ROUND_TARGET: Record<string, number> =
+  Object.fromEntries(Object.entries(ROUND_DEFS).map(([k, v]) => [k, v.target]));
 
 export type EpisodeStats = {
   episode: number;
@@ -352,9 +361,9 @@ export class TrainingRun {
             // In the joint round both containers land at the start, so both
             // windows span (almost) the whole episode -- shared credit is
             // inherent to judging a configuration jointly.
-            const endTick = PLACEMENT_ROUND === "joint"
+            const endTick = ROUND.joint
               ? w.tick : (placements[i + 1]?.tick ?? w.tick);
-            const endWealth = PLACEMENT_ROUND === "joint"
+            const endWealth = ROUND.joint
               ? (w.energyDelivered + w.energyUpgraded + w.builtValue)
               : (placements[i + 1]?.wealth
                  ?? (w.energyDelivered + w.energyUpgraded + w.builtValue));

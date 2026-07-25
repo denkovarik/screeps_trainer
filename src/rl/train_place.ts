@@ -47,10 +47,11 @@ run.placeEvolver.round = process.env.PLACE_ROUND ?? "1";
 run.placeEvolver.save();   // the showcase's progress line shows the round live
 
 import { writeProgress } from "./place.js";
-const ROUND_INDEX: Record<string, number> = { "1": 1, "2": 2, "joint": 3 };
+const ROUND_INDEX: Record<string, number> =
+  { "1": 1, "2": 2, "joint": 3, "joint2": 3, "3": 4, "joint3": 5 };
 const roundName = process.env.PLACE_ROUND ?? "1";
 const progress = (done = false) => writeProgress(run.placeEvolver.room, {
-  round: roundName, roundIndex: ROUND_INDEX[roundName] ?? 1, roundsTotal: 3,
+  round: roundName, roundIndex: ROUND_INDEX[roundName] ?? 1, roundsTotal: 5,
   episode: Math.min(run.episode, episodes), episodes, at: Date.now(), done,
 });
 progress();
