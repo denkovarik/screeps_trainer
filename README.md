@@ -4,6 +4,12 @@ A fast TypeScript simulator of our Screeps room that **trains creep policies**
 (Q-learning) to harvest energy, deliver it, upgrade the controller, and build.
 Built to answer: *instead of hand-coding creep behavior, can we train it?*
 
+**Strategy (the human's standing direction):** use this trainer *wherever
+practical*. Harvest/upgrade is the baseline proof; the real payoff is
+behaviors too hard to hand-code — movement coordination now, combat later
+(how attack creeps maneuver, focus fire, retreat). Training those instead
+of programming them is this team's intended long-term advantage.
+
 **Audience note: this README is written for the AI agents of the hub team.**
 You are allowed — expected — to modify this trainer to control how your
 creeps are trained. Every `write_file` you make here is auto-committed;
