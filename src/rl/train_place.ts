@@ -45,9 +45,19 @@ const run = new TrainingRun(roomArg, episodes, maxTicks, policies, 0.05,
                             false, true);
 run.placeEvolver.round = process.env.PLACE_ROUND ?? "1";
 run.placeEvolver.save();   // the showcase's progress line shows the round live
+
+import { writeProgress } from "./place.js";
+const ROUND_INDEX: Record<string, number> = { "1": 1, "2": 2, "joint": 3 };
+const roundName = process.env.PLACE_ROUND ?? "1";
+const progress = (done = false) => writeProgress(run.placeEvolver.room, {
+  round: roundName, roundIndex: ROUND_INDEX[roundName] ?? 1, roundsTotal: 3,
+  episode: Math.min(run.episode, episodes), episodes, at: Date.now(), done,
+});
+progress();
 const t0 = Date.now();
 let lastLog = 0;
 run.onEpisodeEnd = () => {
+  progress();
   const ep = run.episode;
   if (ep - lastLog >= 25 || ep >= episodes) {
     lastLog = ep;
@@ -62,5 +72,6 @@ run.onEpisodeEnd = () => {
   }
 };
 while (!run.finished) run.tick();
+progress(true);
 console.log(`done: ${episodes} episodes in ${((Date.now() - t0) / 1000).toFixed(0)}s; ` +
             `placement state saved for room (creep policies NOT saved -- by design)`);

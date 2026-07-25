@@ -14,7 +14,7 @@ import {
   stateNames, vocabFor, type ResetOptions,
 } from "./env.js";
 import { BodyEvolver } from "./evolve.js";
-import { PlacementEvolver, type PlacementElite } from "./place.js";
+import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
@@ -387,7 +387,16 @@ export class TrainingRun {
     if (now - this.placeInfoAt > 5000) {
       if (this.placeReadonly) this.placeEvolver.reload();
       const parts: string[] = [];
-      if (this.placeEvolver.round) parts.push(`round ${this.placeEvolver.round}`);
+      const prog = readProgress(this.placeEvolver.room);
+      if (prog && Date.now() - prog.at < 60_000 && !prog.done) {
+        parts.push(`ROUND ${prog.roundIndex}/${prog.roundsTotal} · ` +
+                   `episode ${prog.episode}/${prog.episodes}`);
+      } else if (prog?.done && prog.roundIndex === prog.roundsTotal) {
+        parts.push(`ALL ${prog.roundsTotal} ROUNDS COMPLETE`);
+      } else if (prog?.done) {
+        parts.push(`round ${prog.roundIndex}/${prog.roundsTotal} done -- ` +
+                   `next round starting`);
+      }
       parts.push(`${this.placeEvolver.trials} trials`);
       for (const s of [1, 2]) {
         const pool = this.placeEvolver.stages[s] ?? [];

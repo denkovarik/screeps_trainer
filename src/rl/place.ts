@@ -37,6 +37,31 @@ function historyFile(room: string): string {
   return path.resolve(process.cwd(), "policies", `placement.${room}.history.jsonl`);
 }
 
+// Live run progress (round i/3, episode e/E) -- written by the headless
+// trainer every episode, read by the showcase for the human's progress bar.
+export type PlacementProgress = {
+  round: string; roundIndex: number; roundsTotal: number;
+  episode: number; episodes: number; at: number; done?: boolean;
+};
+
+export function progressFile(room: string): string {
+  return path.resolve(process.cwd(), "policies", `placement.${room}.progress.json`);
+}
+
+export function writeProgress(room: string, p: PlacementProgress): void {
+  try {
+    fs.writeFileSync(progressFile(room), JSON.stringify(p));
+  } catch { /* best-effort */ }
+}
+
+export function readProgress(room: string): PlacementProgress | null {
+  try {
+    return JSON.parse(fs.readFileSync(progressFile(room), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 const clamp = (v: number) => Math.max(1, Math.min(48, Math.round(v)));
 const randPos = (): Pos => ({ x: clamp(1 + Math.random() * 47), y: clamp(1 + Math.random() * 47) });
 
