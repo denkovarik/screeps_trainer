@@ -42,6 +42,19 @@ Direct commands (equivalent, for reference): `npx tsx src/run_headless.ts 5000 -
 | How the trained bot is generated | `src/rl/codegen.ts` | Emits `bot/main.js` with Q-tables embedded, macros mapped to the real game API. |
 | Long-horizon evaluation | `src/rl/endurance.ts` | The serious metric: controller progress per tick over 50–100k ticks. Runs are NOISY — repeat before believing a change helped. |
 
+## Body evolution (yes, creep bodies breed)
+
+`src/rl/evolve.ts` is a genetic algorithm that runs **automatically during
+training**: every creep life is one fitness trial (raw output per tick alive
+— what it mined / upgraded / built / moved), the best body genomes per role
+reproduce with occasional ±1-part mutations, the rest go extinct. So you do
+NOT hand-pick WORK/CARRY/MOVE counts — you train, and the bodies optimize
+themselves. Knobs worth knowing: `EVOLVED_ROLES`, `POOL_SIZE` (elites kept),
+`MUTATE_RATE`, `FRESH_RATE`, and the per-role `output()` fitness function.
+Cost discipline is deliberately NOT in the fitness (the governor's energy
+budget handles it) — an output-per-cost fitness was tried and bred useless
+minimal creeps.
+
 Room snapshots live in `rooms/` (`W3N4.live.json` = latest live capture).
 Trained tables persist in `policies/`.
 
