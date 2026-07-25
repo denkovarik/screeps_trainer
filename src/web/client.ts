@@ -1133,14 +1133,68 @@ function draw() {
     }
   }
 
-  // controller
-  ctx.fillStyle = "#9b59b6";
-  ctx.fillRect(
-    room.controller.x * tile + tile * 0.2,
-    room.controller.y * tile + tile * 0.2,
-    tile * 0.6,
-    tile * 0.6
-  );
+  // controller: Screeps-style octagonal gem (matches the main-server
+  // viewer) -- dark body, purple core, glow, RCL number, progress ring.
+  {
+    const ccx = room.controller.x * tile + tile / 2;
+    const ccy = room.controller.y * tile + tile / 2;
+    const rot = Math.PI / 8;
+    const poly = (r: number, fill: string, stroke?: string) => {
+      ctx.beginPath();
+      for (let k = 0; k < 8; k++) {
+        const a = rot + (k * Math.PI) / 4;
+        const x = ccx + Math.cos(a) * r;
+        const y = ccy + Math.sin(a) * r;
+        if (k) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    };
+    ctx.save();
+    ctx.shadowColor = "#9b59b6";
+    ctx.shadowBlur = tile * 0.5;
+    poly(tile * 0.48, "#2b2436", "#5d6472");
+    ctx.shadowBlur = 0;
+    poly(tile * 0.35, "#8e44ad");
+    poly(tile * 0.2, "#c9a0dc");
+    const lvl = snapshot?.controllerLevel ?? 0;
+    const prog = snapshot?.controllerProgress ?? 0;
+    const NEXT_LEVEL: Record<number, number> = {
+      1: 200, 2: 45000, 3: 135000, 4: 405000,
+      5: 1215000, 6: 3645000, 7: 10935000,
+    };
+    const need = NEXT_LEVEL[lvl];
+    if (need) {
+      const frac = Math.max(0, Math.min(1, prog / need));
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(155,89,182,0.35)";
+      ctx.lineWidth = Math.max(2, tile * 0.08);
+      ctx.arc(ccx, ccy, tile * 0.58, 0, Math.PI * 2);
+      ctx.stroke();
+      if (frac > 0) {
+        ctx.beginPath();
+        ctx.strokeStyle = "#e4b7ff";
+        ctx.arc(ccx, ccy, tile * 0.58, -Math.PI / 2,
+                -Math.PI / 2 + frac * Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    ctx.fillStyle = "#fff";
+    ctx.font = `bold ${tile * 0.42}px ui-monospace, monospace`;
+    ctx.textAlign = "center";
+    ctx.strokeStyle = "#2b2436";
+    ctx.lineWidth = 3;
+    ctx.strokeText(String(lvl), ccx, ccy + tile * 0.15);
+    ctx.fillText(String(lvl), ccx, ccy + tile * 0.15);
+    ctx.restore();
+  }
 
   // structures (use server-provided structure energy from snapshot)
   for (const st of room.structures) {
