@@ -537,6 +537,14 @@ export function autoPlaceContainer(world: World): void {
     if (placements.length >= unifiedSlots) return;
     const last = placements[placements.length - 1];
     if (last && world.tick - last.tick < containerSpacing) return;
+    // One project at a time (the human's rule): the next slot waits until
+    // the previous structure is FULLY BUILT -- a pile of open sites splits
+    // the builders and funds nothing to completion. (The tower's 1-energy
+    // wall site doesn't count as a project.)
+    if (containerPlacementMode !== "built"
+        && world.constructionSites.some(s => s.type !== "constructedWall")) {
+      return;
+    }
     const stage = placements.length + 1;
     const spec = containerPlacer
       ? containerPlacer(stage)
