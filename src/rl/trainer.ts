@@ -524,6 +524,14 @@ export class TrainingRun {
           const exploring = ROUND_EXPLORING[PLACEMENT_ROUND];
           const wealthNow = w.energyDelivered + w.energyUpgraded
             + w.builtValue - w.hostileDamage;
+          // DEATH PENALTY (the human's rule, 2026-07-25): a colony that
+          // didn't reach the planned end takes a flat -100k on its judged
+          // wealth -- controller progress banked before dying no longer
+          // buys a decent score, so every dead episode ranks below every
+          // surviving one. The residual gradient (dying later with more
+          // wealth is slightly less bad) gives the learner a slope toward
+          // survival -- i.e. toward building and feeding a tower.
+          const deathPenalty = w.dead ? 100_000 : 0;
           for (let i = 0; i < placements.length; i++) {
             const stage = placements[i].stage ?? i + 1;
             if (!exploring.includes(stage)) continue;  // frozen stages aren't re-judged
@@ -550,7 +558,7 @@ export class TrainingRun {
                 stage,
                 { x: start.x, y: start.y,
                   type: (start as { type?: "container" | "tower" }).type },
-                (endWealth - start.wealth) / dt);
+                (endWealth - start.wealth - deathPenalty) / dt);
             }
           }
         }
