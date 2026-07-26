@@ -525,7 +525,14 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
       const primaryClaimants = world.creeps.filter(c =>
         c !== creep && c.role === "transporter" && primaryIds.has(c.targetId)).length;
       let sawFree = false;
-      for (const type of primaryClaimants < 2 ? PRIMARY_SINKS : []) {
+      // Under attack the tower comes FIRST: the diagnostic showed camped
+      // invaders drain the spawn 20/t, so "spawn has free capacity" is
+      // permanently true mid-siege and the fixed spawn-first order starved
+      // the tower dry (179 defenseless ticks, colony wiped) exactly when
+      // shooting mattered.
+      const sinkOrder = world.hostiles.length > 0
+        ? ["tower", "spawn", "extension"] : PRIMARY_SINKS;
+      for (const type of primaryClaimants < 2 ? sinkOrder : []) {
         const withRoom = world.room.structures.filter(s => s.type === type && free(s.id));
         if (withRoom.length > 0) sawFree = true;
         const pickFrom = withRoom.filter(t => {
