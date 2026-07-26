@@ -234,7 +234,7 @@ export class TrainingRun {
             // later rounds place every container at the episode start
             setContainerSpacing(prog.round === "1" ? 1000 : 0);
             const towerRound = prog.round === "tower";
-            if (prog.round.startsWith("slot")) {
+            if (UNIFIED_ROUNDS.has(prog.round)) {
               setUnifiedSlots(ROUND_TARGET[prog.round] ?? 1);
               setContainerTarget(0);
               setTowerTarget(0);
