@@ -384,8 +384,13 @@ export class TrainingRun {
       : Math.min(10_000, this.env.defaultTicks);
     return {
       ticks: Math.min(this.env.defaultTicks, minTicks + 100 * (this.episode - 1)),
-      // Alternate the sink regimes so upgrade states keep getting visits.
-      spawnStartsFull: this.episode % 2 === 0,
+      // Alternate the sink regimes so upgrade states keep getting visits
+      // -- but NOT in placement rounds: a 121-energy spawn (below one
+      // creep's cost) breeds colonies that die at birth, and with
+      // planned-window judging those corpses flooded the pools with
+      // fitness ~0.04 (observed live). Placement is judged from a funded
+      // start; poverty robustness is the creep curriculum's job.
+      spawnStartsFull: this.placeLearn ? true : this.episode % 2 === 0,
       // Artificial source flicker DISABLED (Dennis, 2026-07-12 evening —
       // "we don't need that"): real depletion and crowding provide the
       // source-unavailable experience; the mechanism stays for --solo-style
