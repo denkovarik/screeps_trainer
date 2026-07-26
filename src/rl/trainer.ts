@@ -116,6 +116,12 @@ export class TrainingRun {
 
   episode = 1;
   finished = false;
+  // Episodes where the colony lived to the planned end. In placement
+  // rounds only THESE advance the round quota (the human's rule): a
+  // wiped colony still reports its miserable fitness -- that is the
+  // lesson -- but it doesn't count as progress, so a round cannot end
+  // until the policy learns to survive the siege (i.e. builds defense).
+  survivedEpisodes = 0;
   // The gene pool persists across EPISODES (that's the whole point);
   // train.ts seeds it from policies/bodies.json on --continue.
   evolver = new BodyEvolver();
@@ -548,9 +554,19 @@ export class TrainingRun {
             }
           }
         }
+        if (!this.env.world.dead) this.survivedEpisodes++;
         this.episode++;
         this.epsilon = Math.max(this.epsilonMin, this.epsilon * this.epsilonDecay);
-        if (this.episode > this.episodes) this.finished = true;
+        if (this.placeLearn) {
+          // survivor-gated rounds, with a hard cap so a hopeless policy
+          // can't spin one round forever (25x the quota in attempts)
+          if (this.survivedEpisodes >= this.episodes
+              || this.episode > this.episodes * 25) {
+            this.finished = true;
+          }
+        } else if (this.episode > this.episodes) {
+          this.finished = true;
+        }
       }
       this.epReward = 0;
       this.options.clear();

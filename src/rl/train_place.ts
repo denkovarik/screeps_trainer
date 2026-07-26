@@ -62,7 +62,9 @@ const roundName = process.env.PLACE_ROUND ?? "1";
 const progress = (done = false) => writeProgress(run.placeEvolver.room, {
   round: roundName, roundIndex: ROUND_INDEX[roundName] ?? 1,
   roundsTotal: LADDER.length,
-  episode: Math.min(run.episode, episodes), episodes, at: Date.now(), done,
+  // the round advances on SURVIVING episodes only (the human's rule)
+  episode: Math.min(run.survivedEpisodes, episodes), episodes,
+  at: Date.now(), done,
 });
 progress();
 const t0 = Date.now();
@@ -86,7 +88,8 @@ run.onEpisodeEnd = () => {
     const s1 = run.placeEvolver.best(1);
     const s2 = run.placeEvolver.best(2);
     console.log(
-      `ep ${ep}/${episodes} (${(ep / secs).toFixed(1)}/s) ` +
+      `ep ${ep} alive=${run.survivedEpisodes}/${episodes} ` +
+      `(${(ep / secs).toFixed(1)}/s) ` +
       `trials=${run.placeEvolver.trials} ` +
       `best1=${s1 ? `(${s1.x},${s1.y}) f=${s1.fitness.toFixed(2)} v${s1.visits}` : "-"} ` +
       `best2=${s2 ? `(${s2.x},${s2.y}) f=${s2.fitness.toFixed(2)} v${s2.visits}` : "-"}`);
