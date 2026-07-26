@@ -371,16 +371,17 @@ export class TrainingRun {
   // investments, construction projects, and deep economies to pay off.
   private scenario(): ResetOptions {
     const t = (this.episode - 1) / Math.max(1, this.episodes);
-    // Dennis (2026-07-12): every episode runs at least 1000 ticks — the
-    // colony economics (TTL waves, container cycles) don't even show up in
-    // shorter laps — then grows 100 ticks per episode to the full length.
-    // Placement rounds SKIP the ramp: invaders only arrive after the
-    // 2000-tick grace, so a short episode never tests defense and would
-    // systematically judge towers useless (the smoke test caught exactly
-    // this — 12 ramped episodes, zero invaders ever seen).
+    // Dennis (2026-07-12; floor raised 1000 -> 3000 on 2026-07-25): the
+    // colony economics (TTL waves, container cycles, and now real
+    // construction projects) don't even show up in shorter laps — then
+    // grows 100 ticks per episode to the full length. Placement rounds
+    // SKIP the ramp: invaders only arrive after the grace period, so a
+    // short episode never tests defense and would systematically judge
+    // towers useless (the smoke test caught exactly this — 12 ramped
+    // episodes, zero invaders ever seen).
     const minTicks = this.placeLearn
       ? this.env.defaultTicks
-      : Math.min(1000, this.env.defaultTicks);
+      : Math.min(3000, this.env.defaultTicks);
     return {
       ticks: Math.min(this.env.defaultTicks, minTicks + 100 * (this.episode - 1)),
       // Alternate the sink regimes so upgrade states keep getting visits.
