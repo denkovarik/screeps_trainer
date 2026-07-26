@@ -54,10 +54,26 @@ ROUND_DEFS["tower"] = { target: MAX_CONTAINERS, exploring: [6], joint: false };
 // UNIFIED slot rounds (the human's final design): slot k decides WHICH
 // structure (container or tower) AND WHERE, given slots 1..k-1 frozen.
 // Invaders run from the start of every slot episode.
+// sjointk rounds are the UNLEARNING mechanism (the human's question:
+// "can it unlearn a bad tower spot from round 1?"): after slot k is
+// learned greedily, ALL slots 1..k re-explore together -- type and
+// position included -- so an early decision that turned out to poison
+// the fuller base gets revised under the full current pressure. This
+// mirrors the greedy+joint curriculum the container experiments
+// validated (20.4 vs 12.9 for greedy-only vs joint-only; the
+// alternation beat both).
 for (let k = 1; k <= 6; k++) {
   ROUND_DEFS["slot" + k] = { target: k, exploring: [k], joint: false };
+  if (k >= 2) {
+    ROUND_DEFS["sjoint" + k] = {
+      target: k,
+      exploring: Array.from({ length: k }, (_, i) => i + 1),
+      joint: true,
+    };
+  }
 }
-const UNIFIED_ROUNDS = new Set(Array.from({ length: 6 }, (_, i) => "slot" + (i + 1)));
+const UNIFIED_ROUNDS = new Set(Object.keys(ROUND_DEFS)
+  .filter(r => r.startsWith("slot") || r.startsWith("sjoint")));
 const PLACEMENT_ROUND = process.env.PLACE_ROUND || "1";
 const ROUND = ROUND_DEFS[PLACEMENT_ROUND] ?? ROUND_DEFS["1"];
 const ROUND_EXPLORING: Record<string, number[]> =
@@ -314,7 +330,9 @@ export class TrainingRun {
         // The judged slot lands as a real construction SITE (its fitness
         // pays the build cost and the builders' time); frozen slots
         // materialize built -- they were built in their own rounds.
-        setContainerPlacementMode("hybrid");
+        // sjoint rounds judge the whole CONFIGURATION in use: everything
+        // pre-built (buildability was proven in the greedy rounds).
+        setContainerPlacementMode(ROUND.joint ? "built" : "hybrid");
         // All slots place at episode start: only ONE slot is judged per
         // round, so staggering just eats its fitness window (slot 6 at
         // tick 3000 of 3200 could never meet the 600-tick minimum).
@@ -524,14 +542,11 @@ export class TrainingRun {
           const exploring = ROUND_EXPLORING[PLACEMENT_ROUND];
           const wealthNow = w.energyDelivered + w.energyUpgraded
             + w.builtValue - w.hostileDamage;
-          // DEATH PENALTY (the human's rule, 2026-07-25): a colony that
-          // didn't reach the planned end takes a flat -100k on its judged
-          // wealth -- controller progress banked before dying no longer
-          // buys a decent score, so every dead episode ranks below every
-          // surviving one. The residual gradient (dying later with more
-          // wealth is slightly less bad) gives the learner a slope toward
-          // survival -- i.e. toward building and feeding a tower.
-          const deathPenalty = w.dead ? 100_000 : 0;
+          // DEATH RULE (the human's calibration, 2026-07-25): an episode
+          // that doesn't reach the planned end earns NOTHING -- banked
+          // controller progress doesn't count -- plus a small sting (-1),
+          // so every dead episode ranks below every survivor without the
+          // distortion of a huge flat penalty.
           for (let i = 0; i < placements.length; i++) {
             const stage = placements[i].stage ?? i + 1;
             if (!exploring.includes(stage)) continue;  // frozen stages aren't re-judged
@@ -558,7 +573,7 @@ export class TrainingRun {
                 stage,
                 { x: start.x, y: start.y,
                   type: (start as { type?: "container" | "tower" }).type },
-                (endWealth - start.wealth - deathPenalty) / dt);
+                w.dead ? -1 : (endWealth - start.wealth) / dt);
             }
           }
         }
