@@ -1299,6 +1299,30 @@ function draw() {
     }
   }
 
+  // hostiles: invaders render red with a health bar (tower training rounds)
+  if (snapshot?.hostiles?.length) {
+    for (const h of snapshot.hostiles) {
+      const hx = h.x * tile + tile / 2, hy = h.y * tile + tile / 2;
+      ctx.save();
+      ctx.shadowColor = "#e74c3c";
+      ctx.shadowBlur = tile * 0.5;
+      ctx.beginPath();
+      ctx.arc(hx, hy, tile * 0.42, 0, Math.PI * 2);
+      ctx.fillStyle = "#7a1f1f";
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "#e74c3c";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      const hfrac = Math.max(0, Math.min(1, h.hits / 800));
+      ctx.fillStyle = "#2b0d0d";
+      ctx.fillRect(h.x * tile, h.y * tile - 4, tile, 3);
+      ctx.fillStyle = "#e74c3c";
+      ctx.fillRect(h.x * tile, h.y * tile - 4, tile * hfrac, 3);
+      ctx.restore();
+    }
+  }
+
   // overlays last
   drawHoverOverlay();
 }
