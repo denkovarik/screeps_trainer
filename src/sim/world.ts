@@ -1041,12 +1041,12 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   }
   // invaders: spawn at a random edge, hunt creeps, drain the spawn
   if (invadersEnabled) {
-    // THE HORDE (the human's design, grace extended 2026-07-25): the
-    // colony gets 4000 ticks to establish its economy AND physically
-    // build its structures -- with real construction, a tower site
-    // simply couldn't finish before a 2000-tick horde. Then waves land,
-    // growing 2 -> 4 invaders, arriving even while old ones live.
-    const INVADER_GRACE = 4000;
+    // THE HORDE (the human's tuning, 2026-07-25): the colony gets 3000
+    // ticks to establish its economy AND physically build its structures
+    // (2000 was too short for a tower site to finish; 4000 left too
+    // little siege). Then waves land, growing 2 -> 4 invaders, arriving
+    // even while old ones live.
+    const INVADER_GRACE = 3000;
     if (world.nextInvaderAt === null) {
       world.nextInvaderAt = INVADER_GRACE + Math.floor(Math.random() * 400);
     } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 8) {
