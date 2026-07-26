@@ -100,6 +100,7 @@ export type TrainInfo = {
 };
 
 export type SimSnapshot = {
+  hostiles?: { id: string; x: number; y: number; hits: number }[];
   tick: number;
   roomName: string;
   creeps: SimCreep[];

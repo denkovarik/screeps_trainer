@@ -120,10 +120,19 @@ export type World = {
   constructionSites: SimSite[];
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
-  // This episode's sequential container placements, each with the tick and
-  // colony wealth at placement time -- so each stage's fitness is the
-  // throughput of the window IT created (until the next placement/end).
-  containerPlacements?: { x: number; y: number; tick: number; wealth: number }[];
+  // This episode's sequential structure placements (containers, tower),
+  // each with its learning stage, the tick, and colony wealth at placement
+  // time -- so each stage's fitness is the window IT created.
+  containerPlacements?: { x: number; y: number; tick: number; wealth: number;
+                          stage: number }[];
+  // Invader combat (tower-placement training pressure): hostiles walk in
+  // from the room edge like the real game's invaders.
+  hostiles: { id: string; x: number; y: number; hits: number }[];
+  hostileDamage: number;   // wealth destroyed by invaders (creeps, spawn drain)
+  invadersKilled: number;
+  nextInvaderAt: number | null;
+  // hit points for damageable/decaying structures (the repair-sink wall)
+  structureHits: Map<string, { hits: number; hitsMax: number }>;
   spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
   creepSeq: number;                     // id counter for spawned creeps
   // Dropped energy on the ground (dying creeps' cargo); decays like the
@@ -365,7 +374,12 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     creepSeq: creeps.length,
     dropped: [],
     dropSeq: 0,
-    primaryStarvedTicks: 0
+    primaryStarvedTicks: 0,
+    hostiles: [],
+    hostileDamage: 0,
+    invadersKilled: 0,
+    nextInvaderAt: null,
+    structureHits: new Map()
   };
 
   // Construction sites the USER placed on the real server ride in with the
@@ -380,6 +394,23 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
       progress: liveSite.progress ?? 0,
       cost: liveSite.progressTotal ?? BUILD_COSTS[liveSite.type],
     });
+  }
+
+  // Repair-sink wall (test harness for the tower's repair budget): decays
+  // constantly, so a tower must maintain it WITHOUT dropping below the
+  // defense reserve.
+  if (repairSinkEnabled) {
+    const sp = world.room.structures.find(s => s.type === "spawn");
+    if (sp) {
+      for (const spot of ringSpots(world.nav, sp.x, sp.y, 3, 6)) {
+        const id = "sink-wall";
+        world.room.structures.push({ id, type: "constructedWall",
+                                     x: spot.x, y: spot.y, hits: 0 });
+        world.nav[idx(spot.x, spot.y)] = 1;
+        world.structureHits.set(id, { hits: 20000, hitsMax: 50000 });
+        break;
+      }
+    }
   }
 
   autoPlaceContainer(world);
@@ -406,6 +437,22 @@ export let containerTarget = 2;
 export function setContainerTarget(n: number): void {
   containerTarget = Math.max(0, Math.min(5, n));
 }
+
+// --- combat & tower training flags (the human's design) ---
+// Invaders walk in from the room edge like the real game's NPC invaders;
+// they kill adjacent creeps and drain the spawn. Towers shoot them with the
+// real damage-by-range curve. Between invasions a tower REPAIRS -- but only
+// above an energy RESERVE, so defense is never bankrupted by maintenance
+// (the human's budget rule). The repair sink is a decaying wall placed for
+// testing that rule.
+export const TOWER_STAGE = 6;
+export const TOWER_RESERVE = 500;      // energy kept for shooting, never repaired away
+export let invadersEnabled = false;
+export function setInvadersEnabled(v: boolean): void { invadersEnabled = v; }
+export let towerTarget = 0;
+export function setTowerTarget(n: number): void { towerTarget = Math.max(0, Math.min(1, n)); }
+export let repairSinkEnabled = false;
+export function setRepairSink(v: boolean): void { repairSinkEnabled = v; }
 export let containerSpacing = 1000;
 export function setContainerSpacing(n: number): void {
   containerSpacing = Math.max(0, n);
@@ -434,13 +481,58 @@ function placeBuiltContainer(world: World, x: number, y: number): boolean {
   return true;
 }
 
+function placeBuiltTower(world: World, x: number, y: number): boolean {
+  if (!inBounds(x, y)) return false;
+  if (world.nav[idx(x, y)] === 1) return false;
+  if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
+  if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
+  const id = `auto-tower-${x}-${y}`;
+  world.room.structures.push({ id, type: "tower", x, y, hits: 0 });
+  world.nav[idx(x, y)] = 1;                    // towers block movement
+  world.structureEnergy.set(id, { energy: 1000, capacity: 1000 });
+  return true;
+}
+
+function autoPlaceTower(world: World): void {
+  if (towerTarget <= 0) return;
+  if (world.room.structures.some(s => s.type === "tower")) return;
+  const placements = (world.containerPlacements ??= []);
+  const record = (x: number, y: number) => placements.push({
+    x, y, tick: world.tick, stage: TOWER_STAGE,
+    wealth: world.energyDelivered + world.energyUpgraded + world.builtValue
+            - world.hostileDamage,
+  });
+  if (containerPlacer) {
+    const c = containerPlacer(TOWER_STAGE);
+    for (let tries = 0; tries < 30; tries++) {
+      const x = Math.max(1, Math.min(48, c.x + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+      const y = Math.max(1, Math.min(48, c.y + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+      if (placeBuiltTower(world, x, y)) {
+        record(x, y);
+        return;
+      }
+    }
+  }
+  for (let tries = 0; tries < 200; tries++) {
+    const x = 1 + Math.floor(Math.random() * 48);
+    const y = 1 + Math.floor(Math.random() * 48);
+    if (placeBuiltTower(world, x, y)) {
+      record(x, y);
+      return;
+    }
+  }
+}
+
 export function autoPlaceContainer(world: World): void {
   if (world.controllerLevel < 2) return;
   const placements = (world.containerPlacements ??= []);
   const existing =
     world.room.structures.filter(s => s.type === "container").length +
     world.constructionSites.filter(s => s.type === "container").length;
-  if (existing >= containerTarget) return;
+  if (existing >= containerTarget) {
+    autoPlaceTower(world);   // tower placement follows the containers
+    return;
+  }
   // SEQUENTIAL: one container at a time, spaced so the colony adapts to
   // each before the next location is chosen (and judged).
   const last = placements[placements.length - 1];
@@ -450,9 +542,10 @@ export function autoPlaceContainer(world: World): void {
     containerPlacementMode === "built"
       ? placeBuiltContainer(world, x, y)
       : placeSite(world, "container", x, y);
-  const record = (x: number, y: number) => placements.push({
-    x, y, tick: world.tick,
-    wealth: world.energyDelivered + world.energyUpgraded + world.builtValue,
+  const record = (x: number, y: number, recStage = stage) => placements.push({
+    x, y, tick: world.tick, stage: recStage,
+    wealth: world.energyDelivered + world.energyUpgraded + world.builtValue
+            - world.hostileDamage,
   });
   if (containerPlacer) {
     // learned candidate first; jitter locally if the exact tile is invalid
@@ -793,6 +886,96 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
     }
   }
 
+  // ---- combat & tower behavior (the human's design) ----
+  // Towers act first: ATTACK when hostiles exist (real damage-by-range),
+  // otherwise REPAIR -- but never below TOWER_RESERVE, so maintenance can't
+  // bankrupt defense.
+  for (const st of world.room.structures) {
+    if (st.type !== "tower") continue;
+    const se = world.structureEnergy.get(st.id);
+    if (!se) continue;
+    if (world.hostiles.length && se.energy >= 10) {
+      let target = world.hostiles[0];
+      let bd = Infinity;
+      for (const h of world.hostiles) {
+        const d = Math.max(Math.abs(h.x - st.x), Math.abs(h.y - st.y));
+        if (d < bd) { bd = d; target = h; }
+      }
+      const dmg = bd <= 5 ? 600 : bd >= 20 ? 150 : 600 - (bd - 5) * 30;
+      se.energy -= 10;
+      target.hits -= dmg;
+      if (target.hits <= 0) {
+        world.hostiles = world.hostiles.filter(h => h !== target);
+        world.invadersKilled++;
+      }
+    } else if (se.energy > TOWER_RESERVE) {
+      for (const hp of world.structureHits.values()) {
+        if (hp.hits < hp.hitsMax) {
+          se.energy -= 10;
+          hp.hits = Math.min(hp.hitsMax, hp.hits + 500);
+          break;
+        }
+      }
+    }
+  }
+  // the repair sink decays steadily -- constant maintenance demand
+  if (repairSinkEnabled) {
+    for (const hp of world.structureHits.values()) {
+      hp.hits = Math.max(0, hp.hits - 20);
+    }
+  }
+  // invaders: spawn at a random edge, hunt creeps, drain the spawn
+  if (invadersEnabled) {
+    if (world.hostiles.length === 0) {
+      if (world.nextInvaderAt === null) {
+        world.nextInvaderAt = world.tick + 200 + Math.floor(Math.random() * 400);
+      } else if (world.tick >= world.nextInvaderAt) {
+        for (let tries = 0; tries < 100; tries++) {
+          const side = Math.floor(Math.random() * 4);
+          const x = side === 0 ? 1 : side === 1 ? 48 : 1 + Math.floor(Math.random() * 47);
+          const y = side === 2 ? 1 : side === 3 ? 48 : 1 + Math.floor(Math.random() * 47);
+          if (world.nav[idx(x, y)] !== 1) {
+            world.hostiles.push({ id: `inv-${world.tick}`, x, y, hits: 800 });
+            break;
+          }
+        }
+        world.nextInvaderAt = null;
+      }
+    }
+    for (const h of [...world.hostiles]) {
+      let victim = null;
+      let bd = Infinity;
+      for (const c of world.creeps) {
+        const d = Math.max(Math.abs(c.x - h.x), Math.abs(c.y - h.y));
+        if (d < bd) { bd = d; victim = c; }
+      }
+      if (victim && bd <= 1) {
+        world.creeps = world.creeps.filter(c => c !== victim);
+        world.hostileDamage += 200;      // a worker creep's rough value
+        continue;
+      }
+      const sp = world.room.structures.find(s => s.type === "spawn");
+      if (sp && Math.max(Math.abs(sp.x - h.x), Math.abs(sp.y - h.y)) <= 1) {
+        const se = world.structureEnergy.get(sp.id);
+        if (se) {
+          const drain = Math.min(20, se.energy);
+          se.energy -= drain;
+          world.hostileDamage += drain + 5;
+        }
+        continue;
+      }
+      const tx = victim ? victim.x : sp ? sp.x : h.x;
+      const ty = victim ? victim.y : sp ? sp.y : h.y;
+      const dx = Math.sign(tx - h.x), dy = Math.sign(ty - h.y);
+      for (const [nx, ny] of [[h.x + dx, h.y + dy], [h.x + dx, h.y], [h.x, h.y + dy]]) {
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H && world.nav[idx(nx, ny)] !== 1) {
+          h.x = nx; h.y = ny;
+          break;
+        }
+      }
+    }
+  }
+
   // MOVE parts work off fatigue at end of tick (2 per MOVE), so a step's
   // fatigue can clear the same tick it was gained if MOVEs match the load.
   for (const creep of world.creeps) {
@@ -807,6 +990,7 @@ export function buildSnapshot(world: World): SimSnapshot {
     tick: world.tick,
     roomName: world.room.roomName,
     creeps: world.creeps.map(c => ({ ...c })),
+    hostiles: world.hostiles.map(h => ({ ...h })),
     structures: world.room.structures.map(st => {
       const se = world.structureEnergy.get(st.id);
       return {

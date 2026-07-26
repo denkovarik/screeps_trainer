@@ -18,7 +18,7 @@ import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js"
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
-import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget } from "../sim/world.js";
+import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, TOWER_STAGE } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
 
 // A placement is judged by the wealth-throughput window it created (from
@@ -47,6 +47,10 @@ for (let k = 1; k <= MAX_CONTAINERS; k++) {
   }
 }
 ROUND_DEFS["joint"] = ROUND_DEFS["joint2"];
+// TOWER round (the human's design): containers exploited at their learned
+// spots, INVADERS ON, the repair-sink wall active -- the tower's position
+// is what explores, judged by wealth minus hostile damage.
+ROUND_DEFS["tower"] = { target: MAX_CONTAINERS, exploring: [6], joint: false };
 const PLACEMENT_ROUND = process.env.PLACE_ROUND || "1";
 const ROUND = ROUND_DEFS[PLACEMENT_ROUND] ?? ROUND_DEFS["1"];
 const ROUND_EXPLORING: Record<string, number[]> =
@@ -188,6 +192,10 @@ export class TrainingRun {
             // mirror the round's timing too: only round 1 staggers; all
             // later rounds place every container at the episode start
             setContainerSpacing(prog.round === "1" ? 1000 : 0);
+            const towerRound = prog.round === "tower";
+            setTowerTarget(towerRound ? 1 : 0);
+            setInvadersEnabled(towerRound);
+            setRepairSink(towerRound);
           } else {
             const known = Object.keys(this.placeEvolver.stages)
               .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
@@ -245,12 +253,20 @@ export class TrainingRun {
       // Round 1 has a single container; later rounds place everything at
       // the episode start (frozen containers are there from tick 0).
       setContainerSpacing(PLACEMENT_ROUND === "1" ? 1000 : 0);
+      const towerRound = PLACEMENT_ROUND === "tower";
+      setTowerTarget(towerRound ? 1 : 0);
+      setInvadersEnabled(towerRound);
+      setRepairSink(towerRound);
     } else if (!this.placeReadonly) {
-      // exploit mode: place every learned container from tick 0
+      // exploit mode: place every learned structure from tick 0
       const known = Object.keys(this.placeEvolver.stages).map(Number)
         .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
-      setContainerTarget(known.length ? Math.max(...known) : 0);
+      const containers = known.filter(s => s < TOWER_STAGE);
+      setContainerTarget(containers.length ? Math.max(...containers) : 0);
+      setTowerTarget(known.includes(TOWER_STAGE) ? 1 : 0);
       setContainerSpacing(0);
+      setInvadersEnabled(false);
+      setRepairSink(false);
     }
     console.log(`[placement] round ${PLACEMENT_ROUND}: exploring stage(s) ` +
       `${ROUND_EXPLORING[PLACEMENT_ROUND].join(",")}; pools carry ` +
@@ -410,19 +426,20 @@ export class TrainingRun {
           const w = this.env.world;
           const placements = w.containerPlacements ?? [];
           const exploring = ROUND_EXPLORING[PLACEMENT_ROUND];
+          const wealthNow = w.energyDelivered + w.energyUpgraded
+            + w.builtValue - w.hostileDamage;
           for (let i = 0; i < placements.length; i++) {
-            const stage = i + 1;
+            const stage = placements[i].stage ?? i + 1;
             if (!exploring.includes(stage)) continue;  // frozen stages aren't re-judged
             const start = placements[i];
-            // In the joint round both containers land at the start, so both
-            // windows span (almost) the whole episode -- shared credit is
-            // inherent to judging a configuration jointly.
+            // In joint rounds everything lands at the start, so all windows
+            // span (almost) the whole episode -- shared credit is inherent
+            // to judging a configuration jointly.
             const endTick = ROUND.joint
               ? w.tick : (placements[i + 1]?.tick ?? w.tick);
             const endWealth = ROUND.joint
-              ? (w.energyDelivered + w.energyUpgraded + w.builtValue)
-              : (placements[i + 1]?.wealth
-                 ?? (w.energyDelivered + w.energyUpgraded + w.builtValue));
+              ? wealthNow
+              : (placements[i + 1]?.wealth ?? wealthNow);
             const dt = endTick - start.tick;
             if (dt >= PLACEMENT_MIN_WINDOW) {
               this.placeEvolver.report(stage, { x: start.x, y: start.y },
