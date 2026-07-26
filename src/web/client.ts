@@ -701,63 +701,30 @@ const towerAim = new Map<string, number>();
 const towerAimTarget = new Map<string, number>();
 
 function drawTower(px: number, py: number, energy = 0, capacity = 1000) {
+  // Just the BASE PAD -- the turret head (barrel + cap) is drawn by the
+  // caller and swivels; the old static body/gun read as a second, frozen
+  // turret (the human's complaint).
   const cx = px + tile / 2;
   const cy = py + tile / 2;
-
   ctx.save();
-
   const r = tile * 0.42;
-
   ctx.beginPath();
   ctx.arc(cx, cy, r, 0, Math.PI * 2);
   ctx.fillStyle = "#000";
   ctx.fill();
-
   ctx.strokeStyle = "#2ecc71";
   ctx.lineWidth = 1;
   ctx.stroke();
-
-  const baseW = tile * 0.55;
-  const baseH = tile * 0.75;
-
-  const baseX = cx - baseW / 2;
-  const baseY = cy - baseH / 2;
-
-  ctx.fillStyle = "#777";
-  ctx.strokeStyle = "#000";
-  ctx.lineWidth = 1;
-
-  ctx.fillRect(baseX, baseY, baseW, baseH);
-  ctx.strokeRect(baseX, baseY, baseW, baseH);
-
-  const pad = 1;
-
-  const innerX = baseX + pad;
-  const innerY = baseY + pad;
-  const innerW = baseW - pad * 2;
-  const innerH = baseH - pad * 2;
-
+  // energy = amber ring filling clockwise from 12 o'clock
   const clamped = Math.max(0, Math.min(energy, capacity));
   const ratio = capacity > 0 ? clamped / capacity : 0;
-
-  const fillH = innerH * ratio;
-
-  ctx.fillStyle = "#f1c40f";
-  ctx.fillRect(innerX, innerY + innerH - fillH, innerW, fillH);
-
-  const gunW = tile * 0.18;
-  const gunH = tile * 0.4;
-
-  const gunX = cx - gunW / 2;
-  const gunY = baseY - gunH + tile * 0.06;
-
-  ctx.fillStyle = "#777";
-  ctx.strokeStyle = "#000";
-  ctx.lineWidth = 1;
-
-  ctx.fillRect(gunX, gunY, gunW, gunH);
-  ctx.strokeRect(gunX, gunY, gunW, gunH);
-
+  if (ratio > 0) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.8, -Math.PI / 2, -Math.PI / 2 + ratio * Math.PI * 2);
+    ctx.strokeStyle = "#f1c40f";
+    ctx.lineWidth = tile * 0.13;
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
@@ -1234,8 +1201,8 @@ function draw() {
 
       case "tower": {
         drawTower(px, py, energy, cap || 1000);
-        const want = towerAimTarget.get(st.id);
-        if (want !== undefined) {
+        const want = towerAimTarget.get(st.id) ?? -Math.PI / 2;
+        {
           // ease toward the target along the shortest arc: the head
           // visibly swivels instead of snapping
           let cur = towerAim.get(st.id) ?? want;
