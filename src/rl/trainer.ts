@@ -365,9 +365,11 @@ export class TrainingRun {
       // construction SITES (the human's call: buildings must be built --
       // the governor hires builders, a site-born tower starts EMPTY), and
       // the sink wall drains whatever tower gets built so transporters
-      // must learn the supply line. Invaders stay off: creep policies
-      // train on a stable, peaceful economy; defense pressure lives in
-      // the placement rounds.
+      // must learn the supply line. Invaders ON (the human, 2026-07-26):
+      // creeps trained in eternal peace drifted away from correct
+      // wartime behavior -- every episode everywhere now faces the
+      // horde at tick 5000, so what the creeps optimize is what they
+      // are judged on.
       const known = Object.keys(this.placeEvolver.stages).map(Number)
         .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
       setUnifiedSlots(known.length ? Math.min(6, known.length) : 0);
@@ -375,7 +377,7 @@ export class TrainingRun {
       setTowerTarget(0);
       setContainerSpacing(0);
       setContainerPlacementMode("site");
-      setInvadersEnabled(false);
+      setInvadersEnabled(true);
       const hasTower = known.some(
         st => this.placeEvolver.stages[st]?.[0]?.type === "tower");
       setRepairSink(hasTower);
