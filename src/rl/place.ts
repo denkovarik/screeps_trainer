@@ -101,9 +101,11 @@ export class PlacementEvolver {
 
   // The most recent trial for a stage -- lets the showcase replay what the
   // trainer JUST tried, not only the reigning best.
-  latestTrial(stage: number): Pos | null {
+  latestTrial(stage: number): (Pos & { type?: StructType }) | null {
     const h = this.history[stage];
-    return h && h.length ? { x: h[h.length - 1].x, y: h[h.length - 1].y } : null;
+    if (!h || !h.length) return null;
+    const t = h[h.length - 1];
+    return { x: t.x, y: t.y, type: t.type };
   }
 
   private loadHistory(): void {

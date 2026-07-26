@@ -131,6 +131,7 @@ export type World = {
   hostileDamage: number;   // wealth destroyed by invaders (creeps, spawn drain)
   invadersKilled: number;
   nextInvaderAt: number | null;
+  dead: boolean;      // colony extinct and unrecoverable -- episode should end
   // hit points for damageable/decaying structures (the repair-sink wall)
   structureHits: Map<string, { hits: number; hitsMax: number }>;
   spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
@@ -379,6 +380,7 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     hostileDamage: 0,
     invadersKilled: 0,
     nextInvaderAt: null,
+    dead: false,
     structureHits: new Map()
   };
 
@@ -691,6 +693,21 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   const spawnEnergy = spawnSt ? world.structureEnergy.get(spawnSt.id)?.energy ?? 0 : 0;
   world.primaryStarvedTicks = spawnEnergy < 200 ? world.primaryStarvedTicks + 1 : 0;
 
+  // Dead-room detection (the human's request: don't simulate a graveyard).
+  // No creeps, none being made, and either the banks can't fund the
+  // cheapest body (200) or invaders are camped with no energized tower to
+  // clear them: nothing can ever happen again -- end the episode.
+  if (!world.dead && world.tick > 50 && world.creeps.length === 0 && !world.spawning) {
+    const funds = world.room.structures
+      .filter(s => s.type === "spawn" || s.type === "extension")
+      .reduce((a, s) => a + (world.structureEnergy.get(s.id)?.energy ?? 0), 0);
+    const towerReady = world.room.structures.some(s => s.type === "tower"
+      && (world.structureEnergy.get(s.id)?.energy ?? 0) >= 10);
+    if (funds < 200 || (world.hostiles.length > 0 && !towerReady)) {
+      world.dead = true;
+    }
+  }
+
 
 
   // Finish a spawn job: the new creep appears on a free tile next to the
@@ -975,13 +992,16 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   }
   // invaders: spawn at a random edge, hunt creeps, drain the spawn
   if (invadersEnabled) {
-    // THE HORDE (the human's escalation): first wave lands within ~50-200
-    // ticks, waves grow with the clock (1 -> 4 invaders), and new waves
-    // keep coming even while old ones live. Defenseless colonies pay.
+    // THE HORDE (the human's design): the colony gets a 2000-tick grace
+    // period to establish its economy and upgrade -- then waves land,
+    // growing 2 -> 4 invaders, arriving even while old ones live. After
+    // the grace ends, a room without a tower is not long for this world.
+    const INVADER_GRACE = 2000;
     if (world.nextInvaderAt === null) {
-      world.nextInvaderAt = world.tick + 50 + Math.floor(Math.random() * 150);
-    } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 6) {
-      const waveSize = Math.min(4, 1 + Math.floor(world.tick / 1200));
+      world.nextInvaderAt = INVADER_GRACE + Math.floor(Math.random() * 400);
+    } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 8) {
+      const waveSize = Math.min(4,
+        2 + Math.floor((world.tick - INVADER_GRACE) / 500));
       for (let n = 0; n < waveSize; n++) {
         for (let tries = 0; tries < 100; tries++) {
           const side = Math.floor(Math.random() * 4);
@@ -993,7 +1013,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
           }
         }
       }
-      world.nextInvaderAt = world.tick + 400 + Math.floor(Math.random() * 400);
+      world.nextInvaderAt = world.tick + 300 + Math.floor(Math.random() * 200);
     }
     for (const h of [...world.hostiles]) {
       let victim = null;

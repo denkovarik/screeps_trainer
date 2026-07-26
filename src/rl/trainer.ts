@@ -273,7 +273,10 @@ export class TrainingRun {
         setUnifiedSlots(ROUND_TARGET[PLACEMENT_ROUND]);
         setContainerTarget(0);
         setTowerTarget(0);
-        setContainerSpacing(600);   // sequential slots within the episode
+        // All slots place at episode start: only ONE slot is judged per
+        // round, so staggering just eats its fitness window (slot 6 at
+        // tick 3000 of 3200 could never meet the 600-tick minimum).
+        setContainerSpacing(0);
         setInvadersEnabled(true);   // early invaders every episode
         setRepairSink(false);
       } else {
@@ -321,7 +324,13 @@ export class TrainingRun {
     // Dennis (2026-07-12): every episode runs at least 1000 ticks — the
     // colony economics (TTL waves, container cycles) don't even show up in
     // shorter laps — then grows 100 ticks per episode to the full length.
-    const minTicks = Math.min(1000, this.env.defaultTicks);
+    // Placement rounds SKIP the ramp: invaders only arrive after the
+    // 2000-tick grace, so a short episode never tests defense and would
+    // systematically judge towers useless (the smoke test caught exactly
+    // this — 12 ramped episodes, zero invaders ever seen).
+    const minTicks = this.placeLearn
+      ? this.env.defaultTicks
+      : Math.min(1000, this.env.defaultTicks);
     return {
       ticks: Math.min(this.env.defaultTicks, minTicks + 100 * (this.episode - 1)),
       // Alternate the sink regimes so upgrade states keep getting visits.

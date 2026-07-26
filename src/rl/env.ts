@@ -462,7 +462,7 @@ export class HarvesterEnv {
     const globalReward = wealthNow - this.prevWealth;
     this.prevWealth = wealthNow;
 
-    const done = this.world.tick >= this.maxTicks;
+    const done = this.world.tick >= this.maxTicks || this.world.dead;
     return { rewards, globalReward, done };
   }
 
