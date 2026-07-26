@@ -219,6 +219,16 @@ export class TrainingRun {
           const prog = readProgress(this.placeEvolver.room);
           if (prog && !prog.done && Date.now() - prog.at < 60_000
               && ROUND_TARGET[prog.round] !== undefined) {
+            // The SHOWCASE must replay episodes at the ACTIVE round's
+            // length (10k + 5k per slot) -- it was clamped to its own
+            // fixed 10k, so on screen the rounds never looked longer
+            // even though the headless trainer scaled correctly (the
+            // human caught this discrepancy).
+            const slotN = parseInt(
+              prog.round.replace("sjoint", "").replace("slot", ""), 10);
+            if (Number.isFinite(slotN) && slotN >= 1) {
+              this.env.maxTicks = 10_000 + 5_000 * (slotN - 1);
+            }
             setContainerTarget(ROUND_TARGET[prog.round]);
             // mirror the round's timing too: only round 1 staggers; all
             // later rounds place every container at the episode start
