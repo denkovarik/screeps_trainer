@@ -18,7 +18,7 @@ import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js"
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
-import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, TOWER_STAGE } from "../sim/world.js";
+import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots, TOWER_STAGE } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
 
 // A placement is judged by the wealth-throughput window it created (from
@@ -51,6 +51,13 @@ ROUND_DEFS["joint"] = ROUND_DEFS["joint2"];
 // spots, INVADERS ON, the repair-sink wall active -- the tower's position
 // is what explores, judged by wealth minus hostile damage.
 ROUND_DEFS["tower"] = { target: MAX_CONTAINERS, exploring: [6], joint: false };
+// UNIFIED slot rounds (the human's final design): slot k decides WHICH
+// structure (container or tower) AND WHERE, given slots 1..k-1 frozen.
+// Invaders run from the start of every slot episode.
+for (let k = 1; k <= 6; k++) {
+  ROUND_DEFS["slot" + k] = { target: k, exploring: [k], joint: false };
+}
+const UNIFIED_ROUNDS = new Set(Array.from({ length: 6 }, (_, i) => "slot" + (i + 1)));
 const PLACEMENT_ROUND = process.env.PLACE_ROUND || "1";
 const ROUND = ROUND_DEFS[PLACEMENT_ROUND] ?? ROUND_DEFS["1"];
 const ROUND_EXPLORING: Record<string, number[]> =
@@ -172,10 +179,9 @@ export class TrainingRun {
     // Round control: frozen stages exploit their learned best; the round's
     // exploring stage(s) search.
     const learnedSpot = (stage: number) => {
-      const s = this.placeEvolver.smoothedBest(stage);
-      if (s) return { x: s.x, y: s.y };
       const b = this.placeEvolver.best(stage);
-      return b ? { x: b.x, y: b.y } : this.placeEvolver.candidate(stage);
+      if (b) return { type: b.type ?? "container", x: b.x, y: b.y };
+      return this.placeEvolver.candidate(stage);
     };
     setContainerPlacer((stage) => {
       if (this.placeReadonly) {
@@ -193,9 +199,18 @@ export class TrainingRun {
             // later rounds place every container at the episode start
             setContainerSpacing(prog.round === "1" ? 1000 : 0);
             const towerRound = prog.round === "tower";
-            setTowerTarget(towerRound ? 1 : 0);
-            setInvadersEnabled(towerRound);
-            setRepairSink(towerRound);
+            if (prog.round.startsWith("slot")) {
+              setUnifiedSlots(ROUND_TARGET[prog.round] ?? 1);
+              setContainerTarget(0);
+              setTowerTarget(0);
+              setInvadersEnabled(true);
+              setRepairSink(false);
+            } else {
+              setUnifiedSlots(0);
+              setTowerTarget(towerRound ? 1 : 0);
+              setInvadersEnabled(towerRound);
+              setRepairSink(towerRound);
+            }
           } else {
             const known = Object.keys(this.placeEvolver.stages)
               .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
@@ -254,16 +269,26 @@ export class TrainingRun {
       // the episode start (frozen containers are there from tick 0).
       setContainerSpacing(PLACEMENT_ROUND === "1" ? 1000 : 0);
       const towerRound = PLACEMENT_ROUND === "tower";
-      setTowerTarget(towerRound ? 1 : 0);
-      setInvadersEnabled(towerRound);
-      setRepairSink(towerRound);
+      if (UNIFIED_ROUNDS.has(PLACEMENT_ROUND)) {
+        setUnifiedSlots(ROUND_TARGET[PLACEMENT_ROUND]);
+        setContainerTarget(0);
+        setTowerTarget(0);
+        setContainerSpacing(600);   // sequential slots within the episode
+        setInvadersEnabled(true);   // early invaders every episode
+        setRepairSink(false);
+      } else {
+        setUnifiedSlots(0);
+        setTowerTarget(towerRound ? 1 : 0);
+        setInvadersEnabled(towerRound);
+        setRepairSink(towerRound);
+      }
     } else if (!this.placeReadonly) {
-      // exploit mode: place every learned structure from tick 0
+      // exploit mode: replay every learned slot (typed) from tick 0
       const known = Object.keys(this.placeEvolver.stages).map(Number)
         .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
-      const containers = known.filter(s => s < TOWER_STAGE);
-      setContainerTarget(containers.length ? Math.max(...containers) : 0);
-      setTowerTarget(known.includes(TOWER_STAGE) ? 1 : 0);
+      setUnifiedSlots(known.length ? Math.min(6, known.length) : 0);
+      setContainerTarget(0);
+      setTowerTarget(0);
       setContainerSpacing(0);
       setInvadersEnabled(false);
       setRepairSink(false);
@@ -442,8 +467,11 @@ export class TrainingRun {
               : (placements[i + 1]?.wealth ?? wealthNow);
             const dt = endTick - start.tick;
             if (dt >= PLACEMENT_MIN_WINDOW) {
-              this.placeEvolver.report(stage, { x: start.x, y: start.y },
-                                       (endWealth - start.wealth) / dt);
+              this.placeEvolver.report(
+                stage,
+                { x: start.x, y: start.y,
+                  type: (start as { type?: "container" | "tower" }).type },
+                (endWealth - start.wealth) / dt);
             }
           }
         }

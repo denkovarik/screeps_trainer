@@ -18,8 +18,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 export type Pos = { x: number; y: number };
-export type PlacementElite = { x: number; y: number; fitness: number; visits: number };
-type Trial = { x: number; y: number; f: number };
+export type StructType = "container" | "tower";
+// The genome now carries WHAT as well as WHERE (the human's unified
+// decision: "which structure do I place next, and where?").
+export type PlacementElite = { x: number; y: number; type?: StructType;
+                               fitness: number; visits: number };
+type Trial = { x: number; y: number; type?: StructType; f: number };
 
 const POOL_SIZE = 10;
 const FRESH_RATE = 0.10;
@@ -110,7 +114,8 @@ export class PlacementEvolver {
         try {
           const t = JSON.parse(line);
           if (t.stage !== undefined && t.x !== undefined) {
-            (this.history[t.stage] ??= []).push({ x: t.x, y: t.y, f: t.fitness });
+            (this.history[t.stage] ??= []).push(
+              { x: t.x, y: t.y, type: t.type, f: t.fitness });
           }
         } catch { /* torn line */ }
       }
@@ -162,29 +167,43 @@ export class PlacementEvolver {
     return best;
   }
 
-  // Where to TRY the stage-th container: champion re-validation every Nth
-  // trial, a fresh-random floor, otherwise surrogate-guided optimism.
-  candidate(stage: number): Pos {
+  // What to TRY at the stage-th slot -- type AND position: champion
+  // re-validation every Nth trial, a fresh-random floor (random type too,
+  // container-leaning), elite mutation with an occasional TYPE FLIP,
+  // otherwise surrogate-guided position under the pool's favored type.
+  candidate(stage: number): { type: StructType; x: number; y: number } {
     const b = this.best(stage);
     if (b && this.trials % REVALIDATE_EVERY === REVALIDATE_EVERY - 1) {
-      return { x: b.x, y: b.y };
+      return { type: b.type ?? "container", x: b.x, y: b.y };
     }
-    if (Math.random() < FRESH_RATE) return randPos();
-    return this.surrogatePick(stage);
+    if (Math.random() < FRESH_RATE || !b) {
+      const type: StructType = Math.random() < 0.3 ? "tower" : "container";
+      const p = randPos();
+      return { type, x: p.x, y: p.y };
+    }
+    const baseType: StructType = b.type ?? "container";
+    const type: StructType = Math.random() < 0.10
+      ? (baseType === "container" ? "tower" : "container")
+      : baseType;
+    const p = this.surrogatePick(stage);
+    return { type, x: p.x, y: p.y };
   }
 
-  report(stage: number, pos: Pos, fitness: number): void {
+  report(stage: number, pos: Pos & { type?: StructType }, fitness: number): void {
     if (this.readonly_) return;
     this.trials++;
-    (this.history[stage] ??= []).push({ x: pos.x, y: pos.y, f: fitness });
+    (this.history[stage] ??= []).push(
+      { x: pos.x, y: pos.y, type: pos.type, f: fitness });
     const pool = (this.stages[stage] ??= []);
-    const hit = pool.find(e => e.x === pos.x && e.y === pos.y);
+    const hit = pool.find(e => e.x === pos.x && e.y === pos.y
+                          && (e.type ?? "container") === (pos.type ?? "container"));
     if (hit) {
       // EMA, not all-time mean: colony conditions drift, recent evidence wins
       hit.fitness = hit.fitness * (1 - EMA_ALPHA) + fitness * EMA_ALPHA;
       hit.visits++;
     } else {
-      pool.push({ x: pos.x, y: pos.y, fitness, visits: 1 });
+      pool.push({ x: pos.x, y: pos.y, type: pos.type ?? "container",
+                  fitness, visits: 1 });
     }
     // Rank by a visit-penalized score (LCB): a lucky single-visit fluke
     // cannot outrank a repeatedly-validated position (winner's curse fix --
@@ -195,7 +214,7 @@ export class PlacementEvolver {
     this.save();
     try {
       fs.appendFileSync(historyFile(this.room),
-        JSON.stringify({ stage, x: pos.x, y: pos.y,
+        JSON.stringify({ stage, x: pos.x, y: pos.y, type: pos.type,
                          fitness: Math.round(fitness * 1000) / 1000 }) + "\n");
     } catch { /* best-effort */ }
   }

@@ -54,7 +54,7 @@ if (!evalMode) {
 
 import { writeProgress } from "./place.js";
 // ladder order: 1, 2, joint2, 3, joint3, 4, joint4, 5, joint5  (9 rounds)
-const LADDER = ["1", "2", "joint2", "3", "joint3", "4", "joint4", "5", "joint5", "tower"];
+const LADDER = ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6"];
 const ROUND_INDEX: Record<string, number> = Object.fromEntries(
   LADDER.map((r, i) => [r, i + 1]));
 ROUND_INDEX["joint"] = ROUND_INDEX["joint2"];

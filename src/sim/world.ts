@@ -124,7 +124,7 @@ export type World = {
   // each with its learning stage, the tick, and colony wealth at placement
   // time -- so each stage's fitness is the window IT created.
   containerPlacements?: { x: number; y: number; tick: number; wealth: number;
-                          stage: number }[];
+                          stage: number; type?: string }[];
   // Invader combat (tower-placement training pressure): hostiles walk in
   // from the room edge like the real game's invaders.
   hostiles: { id: string; x: number; y: number; hits: number }[];
@@ -428,10 +428,19 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
 // SEQUENTIAL placement (the human's design): one container at a time, with
 // CONTAINER_SPACING ticks between placements so the colony adapts to each
 // container before the next location is chosen/judged.
-export let containerPlacer: ((stage: number) => { x: number; y: number }) | null = null;
+export type PlacementSpec = { type?: "container" | "tower"; x: number; y: number };
+export let containerPlacer: ((stage: number) => PlacementSpec) | null = null;
 export function setContainerPlacer(
-  fn: ((stage: number) => { x: number; y: number }) | null): void {
+  fn: ((stage: number) => PlacementSpec) | null): void {
   containerPlacer = fn;
+}
+// Unified slot mode (the human's design): ONE policy decides which
+// structure comes next -- container or tower -- and where. slot k explores
+// given slots 1..k-1 frozen. Invaders run from the episode start so
+// defenseless openings pay their true price.
+export let unifiedSlots = 0;
+export function setUnifiedSlots(n: number): void {
+  unifiedSlots = Math.max(0, Math.min(6, n));
 }
 export let containerTarget = 2;
 export function setContainerTarget(n: number): void {
@@ -526,6 +535,46 @@ function autoPlaceTower(world: World): void {
 export function autoPlaceContainer(world: World): void {
   if (world.controllerLevel < 2) return;
   const placements = (world.containerPlacements ??= []);
+  if (unifiedSlots > 0) {
+    if (placements.length >= unifiedSlots) return;
+    const last = placements[placements.length - 1];
+    if (last && world.tick - last.tick < containerSpacing) return;
+    const stage = placements.length + 1;
+    const spec = containerPlacer
+      ? containerPlacer(stage)
+      : { type: (Math.random() < 0.3 ? "tower" : "container") as "tower" | "container",
+          x: 1 + Math.floor(Math.random() * 48), y: 1 + Math.floor(Math.random() * 48) };
+    let type = spec.type ?? "container";
+    // real limits: 5 containers, 1 tower -- a capped type coerces to the other
+    const nContainers = world.room.structures.filter(s2 => s2.type === "container").length
+      + world.constructionSites.filter(s2 => s2.type === "container").length;
+    const nTowers = world.room.structures.filter(s2 => s2.type === "tower").length;
+    if (type === "tower" && nTowers >= 1) type = "container";
+    if (type === "container" && nContainers >= 5) type = "tower";
+    const tryPlaceU = (x: number, y: number): boolean => {
+      if (containerPlacementMode === "built") {
+        return type === "tower" ? placeBuiltTower(world, x, y)
+                                : placeBuiltContainer(world, x, y);
+      }
+      return placeSite(world, type, x, y);
+    };
+    const recordU = (x: number, y: number) => placements.push({
+      x, y, tick: world.tick, stage, type,
+      wealth: world.energyDelivered + world.energyUpgraded + world.builtValue
+              - world.hostileDamage,
+    });
+    for (let tries = 0; tries < 30; tries++) {
+      const x = Math.max(1, Math.min(48, spec.x + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+      const y = Math.max(1, Math.min(48, spec.y + (tries ? Math.floor(Math.random() * 5) - 2 : 0)));
+      if (tryPlaceU(x, y)) { recordU(x, y); return; }
+    }
+    for (let tries = 0; tries < 200; tries++) {
+      const x = 1 + Math.floor(Math.random() * 48);
+      const y = 1 + Math.floor(Math.random() * 48);
+      if (tryPlaceU(x, y)) { recordU(x, y); return; }
+    }
+    return;
+  }
   const existing =
     world.room.structures.filter(s => s.type === "container").length +
     world.constructionSites.filter(s => s.type === "container").length;
@@ -926,21 +975,25 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   }
   // invaders: spawn at a random edge, hunt creeps, drain the spawn
   if (invadersEnabled) {
-    if (world.hostiles.length === 0) {
-      if (world.nextInvaderAt === null) {
-        world.nextInvaderAt = world.tick + 200 + Math.floor(Math.random() * 400);
-      } else if (world.tick >= world.nextInvaderAt) {
+    // THE HORDE (the human's escalation): first wave lands within ~50-200
+    // ticks, waves grow with the clock (1 -> 4 invaders), and new waves
+    // keep coming even while old ones live. Defenseless colonies pay.
+    if (world.nextInvaderAt === null) {
+      world.nextInvaderAt = world.tick + 50 + Math.floor(Math.random() * 150);
+    } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 6) {
+      const waveSize = Math.min(4, 1 + Math.floor(world.tick / 1200));
+      for (let n = 0; n < waveSize; n++) {
         for (let tries = 0; tries < 100; tries++) {
           const side = Math.floor(Math.random() * 4);
           const x = side === 0 ? 1 : side === 1 ? 48 : 1 + Math.floor(Math.random() * 47);
           const y = side === 2 ? 1 : side === 3 ? 48 : 1 + Math.floor(Math.random() * 47);
           if (world.nav[idx(x, y)] !== 1) {
-            world.hostiles.push({ id: `inv-${world.tick}`, x, y, hits: 800 });
+            world.hostiles.push({ id: `inv-${world.tick}-${n}`, x, y, hits: 800 });
             break;
           }
         }
-        world.nextInvaderAt = null;
       }
+      world.nextInvaderAt = world.tick + 400 + Math.floor(Math.random() * 400);
     }
     for (const h of [...world.hostiles]) {
       let victim = null;
