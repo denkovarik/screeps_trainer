@@ -694,9 +694,11 @@ function drawExtension(px: number, py: number, energy = 0, capacity = 50) {
   }
 }
 
-// Last aim angle per tower id -- the barrel keeps pointing where the
-// tower last acted, so it visibly swivels between targets.
+// Turret tracking: towerAimTarget is where the tower WANTS to point
+// (updated by its attack/repair actions); towerAim is the displayed angle,
+// eased toward the target every frame so the head visibly SWIVELS.
 const towerAim = new Map<string, number>();
+const towerAimTarget = new Map<string, number>();
 
 function drawTower(px: number, py: number, energy = 0, capacity = 1000) {
   const cx = px + tile / 2;
@@ -1232,17 +1234,36 @@ function draw() {
 
       case "tower": {
         drawTower(px, py, energy, cap || 1000);
-        const aim = towerAim.get(st.id);
-        if (aim !== undefined) {
+        const want = towerAimTarget.get(st.id);
+        if (want !== undefined) {
+          // ease toward the target along the shortest arc: the head
+          // visibly swivels instead of snapping
+          let cur = towerAim.get(st.id) ?? want;
+          let diff = want - cur;
+          while (diff > Math.PI) diff -= 2 * Math.PI;
+          while (diff < -Math.PI) diff += 2 * Math.PI;
+          cur += diff * 0.25;
+          towerAim.set(st.id, cur);
           const tcx = px + tile / 2, tcy = py + tile / 2;
           ctx.save();
           ctx.translate(tcx, tcy);
-          ctx.rotate(aim);
-          ctx.fillStyle = "#333";
-          ctx.strokeStyle = "#aaa";
+          ctx.rotate(cur);
+          // barrel
+          ctx.fillStyle = "#222";
+          ctx.strokeStyle = "#999";
           ctx.lineWidth = 1;
-          ctx.fillRect(0, -tile * 0.08, tile * 0.6, tile * 0.16);
-          ctx.strokeRect(0, -tile * 0.08, tile * 0.6, tile * 0.16);
+          ctx.fillRect(0, -tile * 0.1, tile * 0.72, tile * 0.2);
+          ctx.strokeRect(0, -tile * 0.1, tile * 0.72, tile * 0.2);
+          // muzzle tip
+          ctx.fillStyle = "#555";
+          ctx.fillRect(tile * 0.58, -tile * 0.13, tile * 0.14, tile * 0.26);
+          // turret head cap over the barrel base
+          ctx.beginPath();
+          ctx.arc(0, 0, tile * 0.27, 0, Math.PI * 2);
+          ctx.fillStyle = "#3a3a3a";
+          ctx.fill();
+          ctx.strokeStyle = "#bbb";
+          ctx.stroke();
           ctx.restore();
         }
         break;
@@ -1345,8 +1366,12 @@ function draw() {
   // attacks, green repair beam (the human asked to SEE the tower work)
   if (snapshot?.towerActions?.length) {
     for (const a of snapshot.towerActions) {
-      towerAim.set(a.id, Math.atan2(a.ty - a.y, a.tx - a.x));
-      const sx = a.x * tile + tile / 2, sy = a.y * tile + tile / 2;
+      const ang = Math.atan2(a.ty - a.y, a.tx - a.x);
+      towerAimTarget.set(a.id, ang);
+      // the beam leaves from the BARREL TIP, not the tower's center
+      const shown = towerAim.get(a.id) ?? ang;
+      const sx = a.x * tile + tile / 2 + Math.cos(shown) * tile * 0.7;
+      const sy = a.y * tile + tile / 2 + Math.sin(shown) * tile * 0.7;
       const ex = a.tx * tile + tile / 2, ey = a.ty * tile + tile / 2;
       ctx.save();
       if (a.kind === "attack") {
