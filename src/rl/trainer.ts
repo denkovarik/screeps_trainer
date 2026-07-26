@@ -381,7 +381,7 @@ export class TrainingRun {
     // episodes, zero invaders ever seen).
     const minTicks = this.placeLearn
       ? this.env.defaultTicks
-      : Math.min(3000, this.env.defaultTicks);
+      : Math.min(10_000, this.env.defaultTicks);
     return {
       ticks: Math.min(this.env.defaultTicks, minTicks + 100 * (this.episode - 1)),
       // Alternate the sink regimes so upgrade states keep getting visits.

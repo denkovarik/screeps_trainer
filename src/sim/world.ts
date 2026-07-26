@@ -136,6 +136,10 @@ export type World = {
   invadersKilled: number;
   nextInvaderAt: number | null;
   dead: boolean;      // colony extinct and unrecoverable -- episode should end
+  // What each tower DID this tick (attack/repair + target) -- drives the
+  // viewer's swivel/beam animation; rebuilt every tick.
+  towerEvents: { id: string; x: number; y: number; tx: number; ty: number;
+                 kind: "attack" | "repair" }[];
   // hit points for damageable/decaying structures (the repair-sink wall)
   structureHits: Map<string, { hits: number; hitsMax: number }>;
   spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
@@ -385,6 +389,7 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     invadersKilled: 0,
     nextInvaderAt: null,
     dead: false,
+    towerEvents: [],
     structureHits: new Map()
   };
 
@@ -988,6 +993,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   // Towers act first: ATTACK when hostiles exist (real damage-by-range),
   // otherwise REPAIR -- but never below TOWER_RESERVE, so maintenance can't
   // bankrupt defense.
+  world.towerEvents = [];
   for (const st of world.room.structures) {
     if (st.type !== "tower") continue;
     const se = world.structureEnergy.get(st.id);
@@ -1002,15 +1008,22 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       const dmg = bd <= 5 ? 600 : bd >= 20 ? 150 : 600 - (bd - 5) * 30;
       se.energy -= 10;
       target.hits -= dmg;
+      world.towerEvents.push({ id: st.id, x: st.x, y: st.y,
+                               tx: target.x, ty: target.y, kind: "attack" });
       if (target.hits <= 0) {
         world.hostiles = world.hostiles.filter(h => h !== target);
         world.invadersKilled++;
       }
     } else if (se.energy > TOWER_RESERVE) {
-      for (const hp of world.structureHits.values()) {
+      for (const [hid, hp] of world.structureHits) {
         if (hp.hits < hp.hitsMax) {
           se.energy -= 10;
           hp.hits = Math.min(hp.hitsMax, hp.hits + 500);
+          const ws = world.room.structures.find(s2 => s2.id === hid);
+          if (ws) {
+            world.towerEvents.push({ id: st.id, x: st.x, y: st.y,
+                                     tx: ws.x, ty: ws.y, kind: "repair" });
+          }
           break;
         }
       }
@@ -1114,6 +1127,7 @@ export function buildSnapshot(world: World): SimSnapshot {
     roomName: world.room.roomName,
     creeps: world.creeps.map(c => ({ ...c })),
     hostiles: world.hostiles.map(h => ({ ...h })),
+    towerActions: world.towerEvents.map(e => ({ ...e })),
     structures: world.room.structures.map(st => {
       const se = world.structureEnergy.get(st.id);
       return {

@@ -694,6 +694,10 @@ function drawExtension(px: number, py: number, energy = 0, capacity = 50) {
   }
 }
 
+// Last aim angle per tower id -- the barrel keeps pointing where the
+// tower last acted, so it visibly swivels between targets.
+const towerAim = new Map<string, number>();
+
 function drawTower(px: number, py: number, energy = 0, capacity = 1000) {
   const cx = px + tile / 2;
   const cy = py + tile / 2;
@@ -1226,9 +1230,23 @@ function draw() {
         drawExtension(px, py, energy, cap || 50);
         break;
 
-      case "tower":
+      case "tower": {
         drawTower(px, py, energy, cap || 1000);
+        const aim = towerAim.get(st.id);
+        if (aim !== undefined) {
+          const tcx = px + tile / 2, tcy = py + tile / 2;
+          ctx.save();
+          ctx.translate(tcx, tcy);
+          ctx.rotate(aim);
+          ctx.fillStyle = "#333";
+          ctx.strokeStyle = "#aaa";
+          ctx.lineWidth = 1;
+          ctx.fillRect(0, -tile * 0.08, tile * 0.6, tile * 0.16);
+          ctx.strokeRect(0, -tile * 0.08, tile * 0.6, tile * 0.16);
+          ctx.restore();
+        }
         break;
+      }
 
       case "container":
         drawContainer(px, py, energy, cap || 2000);
@@ -1319,6 +1337,48 @@ function draw() {
       ctx.fillRect(h.x * tile, h.y * tile - 4, tile, 3);
       ctx.fillStyle = "#e74c3c";
       ctx.fillRect(h.x * tile, h.y * tile - 4, tile * hfrac, 3);
+      ctx.restore();
+    }
+  }
+
+  // tower actions: swivel the barrel and draw the beam -- red flash for
+  // attacks, green repair beam (the human asked to SEE the tower work)
+  if (snapshot?.towerActions?.length) {
+    for (const a of snapshot.towerActions) {
+      towerAim.set(a.id, Math.atan2(a.ty - a.y, a.tx - a.x));
+      const sx = a.x * tile + tile / 2, sy = a.y * tile + tile / 2;
+      const ex = a.tx * tile + tile / 2, ey = a.ty * tile + tile / 2;
+      ctx.save();
+      if (a.kind === "attack") {
+        const flick = 0.55 + 0.45 * Math.sin(performance.now() / 30);
+        ctx.strokeStyle = `rgba(231, 76, 60, ${flick})`;
+        ctx.lineWidth = 3;
+        ctx.shadowColor = "#e74c3c";
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = `rgba(255, 200, 80, ${flick})`;
+        ctx.beginPath(); ctx.arc(sx, sy, tile * 0.18, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(ex, ey, tile * 0.28, 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.strokeStyle = "rgba(46, 204, 113, 0.8)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = -(performance.now() / 40) % 8;
+        ctx.shadowColor = "#2ecc71";
+        ctx.shadowBlur = 6;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = "rgba(46, 204, 113, 0.6)";
+        ctx.beginPath(); ctx.arc(ex, ey, tile * 0.2, 0, Math.PI * 2); ctx.fill();
+      }
       ctx.restore();
     }
   }
