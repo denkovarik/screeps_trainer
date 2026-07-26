@@ -203,8 +203,9 @@ export class TrainingRun {
               setUnifiedSlots(ROUND_TARGET[prog.round] ?? 1);
               setContainerTarget(0);
               setTowerTarget(0);
+              setContainerPlacementMode("built");
               setInvadersEnabled(true);
-              setRepairSink(false);
+              setRepairSink(true);
             } else {
               setUnifiedSlots(0);
               setTowerTarget(towerRound ? 1 : 0);
@@ -212,9 +213,19 @@ export class TrainingRun {
               setRepairSink(towerRound);
             }
           } else {
+            // No round running: replay the WHOLE learned pipeline the way
+            // the game actually plays it (the human's request) -- typed
+            // slots dropped as construction SITES, the governor hires
+            // builders, transporters keep the finished tower fed against
+            // the sink wall's decay, and the horde tests the result.
             const known = Object.keys(this.placeEvolver.stages)
               .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
-            setContainerTarget(Math.max(1, ...known));
+            setUnifiedSlots(known.length ? Math.min(6, known.length) : 0);
+            setContainerTarget(0);
+            setTowerTarget(0);
+            setContainerPlacementMode("site");
+            setInvadersEnabled(true);
+            setRepairSink(true);
             setContainerSpacing(0);
           }
         }
@@ -255,7 +266,25 @@ export class TrainingRun {
           ?? this.placeEvolver.candidate(stage);
       }
       if (ROUND_EXPLORING[PLACEMENT_ROUND].includes(stage)) {
-        return this.placeEvolver.candidate(stage);
+        // Container-spread constraint (the human's call: adjacent containers
+        // serve the same catchment, so clustered candidates aren't even
+        // worth exploring). A container candidate must sit MIN_SPREAD tiles
+        // (chebyshev) from every already-frozen slot; towers are exempt --
+        // defense wants to be near what it protects.
+        const MIN_SPREAD = parseInt(process.env.PLACE_MIN_SPREAD ?? "8", 10);
+        const prior: { x: number; y: number }[] = [];
+        for (let s = 1; s < stage; s++) {
+          const b = this.placeEvolver.best(s);
+          if (b) prior.push({ x: b.x, y: b.y });
+        }
+        const farEnough = (c: { type?: string; x: number; y: number }) =>
+          c.type === "tower" || prior.every(p =>
+            Math.max(Math.abs(p.x - c.x), Math.abs(p.y - c.y)) >= MIN_SPREAD);
+        let cand = this.placeEvolver.candidate(stage);
+        for (let tries = 0; tries < 25 && !farEnough(cand); tries++) {
+          cand = this.placeEvolver.candidate(stage);
+        }
+        return cand;
       }
       return learnedSpot(stage);
     });
@@ -278,7 +307,12 @@ export class TrainingRun {
         // tick 3000 of 3200 could never meet the 600-tick minimum).
         setContainerSpacing(0);
         setInvadersEnabled(true);   // early invaders every episode
-        setRepairSink(false);
+        // Sink wall ON while judging positions (the human's insight): a
+        // tower is a PERMANENT energy liability -- wall upkeep + shooting
+        // outstrip its starting tank, so transporters must keep a supply
+        // line running inside the judged window, and a tower parked far
+        // from the logistics core pays for its remoteness in fitness.
+        setRepairSink(true);
       } else {
         setUnifiedSlots(0);
         setTowerTarget(towerRound ? 1 : 0);
@@ -286,15 +320,24 @@ export class TrainingRun {
         setRepairSink(towerRound);
       }
     } else if (!this.placeReadonly) {
-      // exploit mode: replay every learned slot (typed) from tick 0
+      // exploit mode (colony training): the learned layout lands as
+      // construction SITES (the human's call: buildings must be built --
+      // the governor hires builders, a site-born tower starts EMPTY), and
+      // the sink wall drains whatever tower gets built so transporters
+      // must learn the supply line. Invaders stay off: creep policies
+      // train on a stable, peaceful economy; defense pressure lives in
+      // the placement rounds.
       const known = Object.keys(this.placeEvolver.stages).map(Number)
         .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
       setUnifiedSlots(known.length ? Math.min(6, known.length) : 0);
       setContainerTarget(0);
       setTowerTarget(0);
       setContainerSpacing(0);
+      setContainerPlacementMode("site");
       setInvadersEnabled(false);
-      setRepairSink(false);
+      const hasTower = known.some(
+        st => this.placeEvolver.stages[st]?.[0]?.type === "tower");
+      setRepairSink(hasTower);
     }
     console.log(`[placement] round ${PLACEMENT_ROUND}: exploring stage(s) ` +
       `${ROUND_EXPLORING[PLACEMENT_ROUND].join(",")}; pools carry ` +
@@ -474,7 +517,15 @@ export class TrainingRun {
             const endWealth = ROUND.joint
               ? wealthNow
               : (placements[i + 1]?.wealth ?? wealthNow);
-            const dt = endTick - start.tick;
+            // Denominator = the PLANNED window, not the lived one. A colony
+            // wiped mid-episode keeps the wealth it banked but pays for
+            // every unlived tick; with lived-tick normalization a dense
+            // layout that earned fast for 2000 peaceful ticks and then got
+            // slaughtered kept its winning per-tick average (the human
+            // spotted the symptom: containers clustering into a death-trap
+            // core that still out-scored survivors).
+            const dt = ((!ROUND.joint && placements[i + 1])
+              ? placements[i + 1].tick : this.env.maxTicks) - start.tick;
             if (dt >= PLACEMENT_MIN_WINDOW) {
               this.placeEvolver.report(
                 stage,

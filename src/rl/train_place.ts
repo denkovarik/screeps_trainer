@@ -74,8 +74,8 @@ const evalFits: number[] = [];
 run.onEpisodeEnd = () => {
   if (evalMode) {
     const w = run.env.world;
-    evalFits.push((w.energyDelivered + w.energyUpgraded + w.builtValue)
-                  / Math.max(1, w.tick));
+    evalFits.push((w.energyDelivered + w.energyUpgraded + w.builtValue
+                   - w.hostileDamage) / Math.max(1, run.env.maxTicks));
     return;
   }
   progress();

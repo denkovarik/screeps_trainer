@@ -500,7 +500,10 @@ function placeBuiltTower(world: World, x: number, y: number): boolean {
   const id = `auto-tower-${x}-${y}`;
   world.room.structures.push({ id, type: "tower", x, y, hits: 0 });
   world.nav[idx(x, y)] = 1;                    // towers block movement
-  world.structureEnergy.set(id, { energy: 1000, capacity: 1000 });
+  // Only the defense reserve is gifted -- the colony must keep the tank
+  // topped up (a full free tank let a mis-placed tower coast through the
+  // whole judged window without ever needing its supply line).
+  world.structureEnergy.set(id, { energy: TOWER_RESERVE, capacity: 1000 });
   return true;
 }
 
@@ -553,6 +556,23 @@ export function autoPlaceContainer(world: World): void {
     const nTowers = world.room.structures.filter(s2 => s2.type === "tower").length;
     if (type === "tower" && nTowers >= 1) type = "container";
     if (type === "container" && nContainers >= 5) type = "tower";
+    // SITE mode: a type the current RCL forbids must coerce (or the slot
+    // queue jams -- observed: tower at RCL2 rejected on every tile, slot 2
+    // stuck retrying forever, slots 3-6 never placed).
+    if (containerPlacementMode !== "built") {
+      const lvl = Math.max(1, Math.min(world.controllerLevel, 8));
+      const allowed = (t: string) => {
+        const lim = RCL_LIMITS[t]?.[lvl - 1] ?? 0;
+        const n = t === "tower"
+          ? nTowers + world.constructionSites.filter(s2 => s2.type === "tower").length
+          : nContainers;
+        return n < lim;
+      };
+      if (!allowed(type)) {
+        const other = type === "tower" ? "container" : "tower";
+        if (allowed(other)) { type = other; } else { return; }
+      }
+    }
     const tryPlaceU = (x: number, y: number): boolean => {
       if (containerPlacementMode === "built") {
         return type === "tower" ? placeBuiltTower(world, x, y)
