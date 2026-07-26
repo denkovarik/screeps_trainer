@@ -180,7 +180,10 @@ export class TrainingRun {
     // exploring stage(s) search.
     const learnedSpot = (stage: number) => {
       const b = this.placeEvolver.best(stage);
-      if (b) return { type: b.type ?? "container", x: b.x, y: b.y };
+      // prebuilt: frozen slots are the base that ALREADY exists; only the
+      // slot under judgment must be built for real (hybrid mode).
+      if (b) return { type: b.type ?? "container", x: b.x, y: b.y,
+                      prebuilt: true };
       return this.placeEvolver.candidate(stage);
     };
     setContainerPlacer((stage) => {
@@ -203,7 +206,7 @@ export class TrainingRun {
               setUnifiedSlots(ROUND_TARGET[prog.round] ?? 1);
               setContainerTarget(0);
               setTowerTarget(0);
-              setContainerPlacementMode("built");
+              setContainerPlacementMode("hybrid");
               setInvadersEnabled(true);
               setRepairSink(true);
             } else {
@@ -302,6 +305,10 @@ export class TrainingRun {
         setUnifiedSlots(ROUND_TARGET[PLACEMENT_ROUND]);
         setContainerTarget(0);
         setTowerTarget(0);
+        // The judged slot lands as a real construction SITE (its fitness
+        // pays the build cost and the builders' time); frozen slots
+        // materialize built -- they were built in their own rounds.
+        setContainerPlacementMode("hybrid");
         // All slots place at episode start: only ONE slot is judged per
         // round, so staggering just eats its fitness window (slot 6 at
         // tick 3000 of 3200 could never meet the 600-tick minimum).

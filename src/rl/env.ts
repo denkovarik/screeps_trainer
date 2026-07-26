@@ -79,6 +79,11 @@ export const CONTAINER_NEED_SPAN = 0.2;
 // per tile moved. Aimless shuttling — wealth-neutral container loops —
 // now bleeds; a purposeful haul out-earns its mileage many times over.
 export const TRANSPORT_MOVE_COST = 0.05;
+// Tower readiness (the human, 2026-07-25): the flat starve penalty made
+// 950/1000 hurt exactly as much as 501/1000, so transporters learned to
+// refill in big batches. This term scales with the DEFICIT, so nearly-full
+// is always better than half-full and topping off keeps paying.
+export const TOWER_TOPOFF_PENALTY = 0.1;
 
 // A creep is a depreciating asset: worth its build cost fresh, zero at
 // death. Buying one is wealth-neutral (spawn energy becomes creep value);
@@ -429,6 +434,8 @@ export class HarvesterEnv {
       const movable = c.store > 0 || bufferStock;
       const starve = c.role === "transporter" && movable
         ? STARVE_PENALTY * starvedWeight : 0;
+      const topoff = c.role === "transporter" && movable
+        ? TOWER_TOPOFF_PENALTY * this.towerDeficitFrac() : 0;
       const unbalance = c.role === "transporter" && movable
         ? BALANCE_PENALTY * balanceErr : 0;
       const mileage = c.role === "transporter" && moved ? TRANSPORT_MOVE_COST : 0;
@@ -448,7 +455,7 @@ export class HarvesterEnv {
       }
       this.prevInWay.set(c.id, inWay);
       rewards.set(c.id,
-        earned - TICK_PENALTY - starve - unbalance - mileage + park -
+        earned - TICK_PENALTY - starve - topoff - unbalance - mileage + park -
         (clogging ? IDLE_PENALTY : 0) -
         (streak > IDLE_GRACE && c.store > 0 ? HOARD_PENALTY : 0));
     }
@@ -464,6 +471,20 @@ export class HarvesterEnv {
 
     const done = this.world.tick >= this.maxTicks || this.world.dead;
     return { rewards, globalReward, done };
+  }
+
+  // Worst tower's empty fraction (0 = all towers full / no tower) — drives
+  // the proportional top-off penalty above.
+  towerDeficitFrac(): number {
+    let worst = 0;
+    for (const s of this.world.room.structures) {
+      if (s.type !== "tower") continue;
+      const st = this.world.structureEnergy.get(s.id);
+      if (st && st.capacity > 0) {
+        worst = Math.max(worst, (st.capacity - st.energy) / st.capacity);
+      }
+    }
+    return worst;
   }
 
   // Weight of the most valuable primary sink with free capacity — 0 when

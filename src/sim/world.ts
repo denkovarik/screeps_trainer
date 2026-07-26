@@ -33,6 +33,7 @@ export const RCL_LIMITS: Record<string, number[]> = {
   container: [       5, 5,  5,  5,  5,  5,  5,  5],
   tower:     [       0, 0,  1,  1,  2,  2,  3,  6],
   storage:   [       0, 0,  0,  1,  1,  1,  1,  1],
+  constructedWall: [ 0, 99, 99, 99, 99, 99, 99, 99],
 };
 
 // Real construction costs (energy). Filling a site with this much energy
@@ -43,6 +44,9 @@ export const BUILD_COSTS: Record<string, number> = {
   container: 5000,
   tower: 5000,
   storage: 30_000,
+  // Real-Screeps economics: a wall SITE completes for 1 energy (born at
+  // 1 hit) -- the real cost is the endless REPAIR budget afterwards.
+  constructedWall: 1,
 };
 
 
@@ -398,22 +402,6 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     });
   }
 
-  // Repair-sink wall (test harness for the tower's repair budget): decays
-  // constantly, so a tower must maintain it WITHOUT dropping below the
-  // defense reserve.
-  if (repairSinkEnabled) {
-    const sp = world.room.structures.find(s => s.type === "spawn");
-    if (sp) {
-      for (const spot of ringSpots(world.nav, sp.x, sp.y, 3, 6)) {
-        const id = "sink-wall";
-        world.room.structures.push({ id, type: "constructedWall",
-                                     x: spot.x, y: spot.y, hits: 0 });
-        world.nav[idx(spot.x, spot.y)] = 1;
-        world.structureHits.set(id, { hits: 20000, hitsMax: 50000 });
-        break;
-      }
-    }
-  }
 
   autoPlaceContainer(world);
   return world;
@@ -430,7 +418,8 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
 // SEQUENTIAL placement (the human's design): one container at a time, with
 // CONTAINER_SPACING ticks between placements so the colony adapts to each
 // container before the next location is chosen/judged.
-export type PlacementSpec = { type?: "container" | "tower"; x: number; y: number };
+export type PlacementSpec = { type?: "container" | "tower"; x: number; y: number;
+                               prebuilt?: boolean };
 export let containerPlacer: ((stage: number) => PlacementSpec) | null = null;
 export function setContainerPlacer(
   fn: ((stage: number) => PlacementSpec) | null): void {
@@ -473,8 +462,12 @@ export function setContainerSpacing(n: number): void {
 // what we're optimizing, the position in USE is. In "built" mode the
 // container appears fully constructed at placement time, so every episode
 // measures the position's value from tick 0 with no builder-path noise.
-export let containerPlacementMode: "site" | "built" = "site";
-export function setContainerPlacementMode(mode: "site" | "built"): void {
+// "hybrid" (training): FROZEN slots from earlier rounds materialize built
+// (they are the base that already exists); the slot under judgment lands
+// as a real construction SITE, so its fitness pays the build cost and the
+// builder effort (the human's rule: nothing springs into existence).
+export let containerPlacementMode: "site" | "built" | "hybrid" = "site";
+export function setContainerPlacementMode(mode: "site" | "built" | "hybrid"): void {
   containerPlacementMode = mode;
 }
 
@@ -559,7 +552,7 @@ export function autoPlaceContainer(world: World): void {
     // SITE mode: a type the current RCL forbids must coerce (or the slot
     // queue jams -- observed: tower at RCL2 rejected on every tile, slot 2
     // stuck retrying forever, slots 3-6 never placed).
-    if (containerPlacementMode !== "built") {
+    if (containerPlacementMode === "site") {
       const lvl = Math.max(1, Math.min(world.controllerLevel, 8));
       const allowed = (t: string) => {
         const lim = RCL_LIMITS[t]?.[lvl - 1] ?? 0;
@@ -574,11 +567,13 @@ export function autoPlaceContainer(world: World): void {
       }
     }
     const tryPlaceU = (x: number, y: number): boolean => {
-      if (containerPlacementMode === "built") {
+      const asBuilt = containerPlacementMode === "built"
+        || (containerPlacementMode === "hybrid" && spec.prebuilt === true);
+      if (asBuilt) {
         return type === "tower" ? placeBuiltTower(world, x, y)
                                 : placeBuiltContainer(world, x, y);
       }
-      return placeSite(world, type, x, y);
+      return placeSite(world, type, x, y, containerPlacementMode === "hybrid");
     };
     const recordU = (x: number, y: number) => placements.push({
       x, y, tick: world.tick, stage, type,
@@ -643,14 +638,17 @@ export function autoPlaceContainer(world: World): void {
 // A USER build order: place a construction site of `type` at (x,y).
 // Validates the real constraints — RCL structure limits, walkable ground,
 // nothing already there, one project at a time.
-export function placeSite(world: World, type: string, x: number, y: number): boolean {
+export function placeSite(world: World, type: string, x: number, y: number,
+                          ignoreRcl = false): boolean {
   const cost = BUILD_COSTS[type];
   if (!cost || !inBounds(x, y)) return false;
-  const level = Math.min(world.controllerLevel, 8);
-  const limit = RCL_LIMITS[type]?.[level - 1] ?? 0;
-  const count = world.room.structures.filter(s => s.type === type).length +
-    world.constructionSites.filter(s => s.type === type).length;
-  if (count >= limit) return false;
+  if (!ignoreRcl) {
+    const level = Math.min(world.controllerLevel, 8);
+    const limit = RCL_LIMITS[type]?.[level - 1] ?? 0;
+    const count = world.room.structures.filter(s => s.type === type).length +
+      world.constructionSites.filter(s => s.type === type).length;
+    if (count >= limit) return false;
+  }
   if (world.nav[idx(x, y)] === 1) return false;
   if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
   if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
@@ -900,6 +898,12 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
             energy: 0,
             capacity: defaultEnergyCapacity(site.type),
           });
+          if (site.type === "constructedWall") {
+            // born at 1 hit like the real game: building it is trivial,
+            // KEEPING it standing is the tower's perpetual energy sink
+            world.structureHits.set(`built-${site.id}`,
+                                    { hits: 1, hitsMax: 50000 });
+          }
           world.builtValue += site.cost;
           world.constructionSites = world.constructionSites.filter(st => st.id !== site.id);
         }
@@ -1004,6 +1008,23 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       }
     }
   }
+  // The tower's sink (the human's design): any tower automatically orders
+  // a wall construction site beside it. BUILDING the wall is trivial (1
+  // energy, a builder finishes it in one touch); KEEPING it standing
+  // against decay is the tower's perpetual repair demand -- which the
+  // transporters must fund, which prices the tower's supply line into
+  // its placement fitness.
+  if (repairSinkEnabled) {
+    const tower = world.room.structures.find(s => s.type === "tower");
+    const hasWall = world.room.structures.some(s => s.type === "constructedWall")
+      || world.constructionSites.some(s => s.type === "constructedWall");
+    if (tower && !hasWall) {
+      for (const spot of ringSpots(world.nav, tower.x, tower.y, 2, 4)) {
+        if (placeSite(world, "constructedWall", spot.x, spot.y, true)) break;
+      }
+    }
+  }
+
   // the repair sink decays steadily -- constant maintenance demand
   if (repairSinkEnabled) {
     for (const hp of world.structureHits.values()) {

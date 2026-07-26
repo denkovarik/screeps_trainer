@@ -529,6 +529,9 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
         const withRoom = world.room.structures.filter(s => s.type === type && free(s.id));
         if (withRoom.length > 0) sawFree = true;
         const pickFrom = withRoom.filter(t => {
+          // towers are exempt from the trip-economy filter: defense
+          // readiness wants topping off even when the deficit is small
+          if (type === "tower") return true;
           const st = world.structureEnergy.get(t.id);
           const deficit = st ? st.capacity - st.energy : 0;
           return deficit > inboundCarry(world, creep, t.id);
