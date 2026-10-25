@@ -9,6 +9,7 @@ import type { CreepIntent } from "./shared.js";
 import { NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS } from "./rl/env.js";
 import { QLearner } from "./rl/qlearn.js";
 import { TrainingRun } from "./rl/trainer.js";
+import { ExtractRun } from "./rl/extract.js";
 import { harvesterIntent } from "./sim/harvester.js";
 import { buildSnapshot, loadWorld, placeSite, stepWorld } from "./sim/world.js";
 
@@ -34,6 +35,8 @@ const argv = process.argv.slice(2);
 const roomArg = argv.find(a => a.endsWith(".json") && !a.startsWith("--")) ?? "rooms/W3N4.json";
 const spawnStartsFull = !argv.includes("--spawn-empty");
 const trainMode = argv.includes("--train");
+// --extract: the one-number mode (net energy income/tick) -- see rl/extract.ts
+const extractMode = argv.includes("--extract");
 const soloMode = argv.includes("--solo"); // train the harvester alone (flicker on, no spawner)
 const freezeMode = argv.includes("--freeze"); // spawner-only training; harvester plays greedily
 const policyArg = argv.find(a => a === "--policy" || a.startsWith("--policy="));
@@ -68,12 +71,14 @@ if (policyArg) {
 
 // Continuing from saved policies starts with mild exploration (0.3) instead
 // of scrambling everything back to random — keeps the learned progress.
-const run = trainMode ? new TrainingRun(ROOM_EXPORT_PATH, episodes, maxTicks, policies,
-                                        policies.harvester ? 0.3 : 1.0, soloMode, freezeMode)
+const run: TrainingRun | ExtractRun | null = extractMode
+  ? new ExtractRun(ROOM_EXPORT_PATH, episodes, maxTicks, { resume: true })
+  : trainMode ? new TrainingRun(ROOM_EXPORT_PATH, episodes, maxTicks, policies,
+                                policies.harvester ? 0.3 : 1.0, soloMode, freezeMode)
   : policies.harvester ? TrainingRun.greedy(ROOM_EXPORT_PATH, policies, maxTicks)
   : null;
 if (run) {
-  run.onEpisodeEnd = (s) => {
+  run.onEpisodeEnd = (s: { episode: number; epsilon: number; reward: number; delivered: number; upgraded: number }) => {
     if (s.episode % 10 === 0) {
       console.log(`ep ${s.episode}/${episodes}  eps ${s.epsilon.toFixed(2)}  ` +
                   `reward ${s.reward.toFixed(0)}  delivered ${s.delivered}  upgraded ${s.upgraded}`);
@@ -85,7 +90,8 @@ let policySaved = !trainMode; // only a live TRAINING run saves at the end
 // Scripted mode: load the room once at startup (train mode owns its world)
 const world = run ? run.env.world : loadWorld(ROOM_EXPORT_PATH, { spawnStartsFull });
 console.log(`room: ${world.room.roomName} (${roomArg})  ` +
-            (trainMode ? `TRAINING ${episodes} episodes at ${tps} ticks/sec`
+            (extractMode ? `EXTRACTION training ${episodes} episodes x ${maxTicks} ticks at ${tps} ticks/sec`
+             : trainMode ? `TRAINING ${episodes} episodes at ${tps} ticks/sec`
              : run ? `greedy playback of loaded policy`
              : `scripted harvester, spawn starts ${spawnStartsFull ? "full" : "empty"}`));
 

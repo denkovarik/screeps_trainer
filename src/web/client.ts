@@ -337,6 +337,26 @@ function hidePickTooltip() {
   pickTooltipEl.innerHTML = "";
 }
 
+// A ruin: a broken grey square whose yellow core shrinks as creeps empty it.
+function drawRuin(px: number, py: number, energy: number, cap: number) {
+  const m = tile * 0.18;
+  ctx.save();
+  ctx.strokeStyle = "rgba(170, 170, 170, 0.55)";
+  ctx.lineWidth = Math.max(1, tile * 0.08);
+  ctx.setLineDash([tile * 0.18, tile * 0.12]);
+  ctx.strokeRect(px + m, py + m, tile - 2 * m, tile - 2 * m);
+  ctx.setLineDash([]);
+  const f = cap > 0 ? Math.max(0, Math.min(1, energy / cap)) : 0;
+  if (f > 0) {
+    const r = tile * 0.08 + tile * 0.2 * Math.sqrt(f);
+    ctx.fillStyle = "#f1c40f";
+    ctx.beginPath();
+    ctx.arc(px + tile / 2, py + tile / 2, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 function structurePriority(type: string): number {
   // smaller = earlier
   switch (type) {
@@ -1036,6 +1056,22 @@ function draw() {
 
     ctx.save();
 
+    // a road site is a faint cross and a thin ring -- NOT a structure ghost
+    // (a planned network of 25-46 road sites drawn as extension ghosts read
+    // as "containers in weird places", 2026-10-24)
+    if (s.type === "road") {
+      ctx.globalAlpha = 0.35;
+      drawRoad(px, py);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = ratio > 0 ? "rgba(52, 152, 219, 0.8)" : "rgba(255, 255, 255, 0.18)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, tile * 0.3, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(ratio, 0.999 * (ratio === 0 ? 1 : ratio)));
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
     // ghost of the finished structure
     ctx.globalAlpha = 0.25;
     switch (s.type) {
@@ -1259,6 +1295,10 @@ function draw() {
 
       case "link":
         drawLink(px, py);
+        break;
+
+      case "ruin":
+        drawRuin(px, py, energy, cap || 1);
         break;
 
       default:

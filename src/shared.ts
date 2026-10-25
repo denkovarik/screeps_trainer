@@ -25,6 +25,14 @@ export type RoomExport = {
     }[];
     // The USER's construction sites on the real server (any number).
     sites?: { type: string; x: number; y: number; progress: number; progressTotal?: number }[];
+    // Ruins with energy left in them (ex-novice rooms are full of them: a
+    // decayed base's storage/towers/extensions, ~12k energy in W47N5).
+    // Withdrawable like a container, walkable, gone at decayIn ticks.
+    ruins?: { id: string; x: number; y: number; energy: number; decayIn: number }[];
+    // Energy lying on the ground and the sources' current fill/regen clock,
+    // so an episode opens on the room exactly as the server shows it.
+    dropped?: { x: number; y: number; amount: number }[];
+    sources?: Record<string, { energy: number; regenIn: number }>;
   };
 };
 

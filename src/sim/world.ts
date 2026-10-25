@@ -34,6 +34,7 @@ export const RCL_LIMITS: Record<string, number[]> = {
   tower:     [       0, 0,  1,  1,  2,  2,  3,  6],
   storage:   [       0, 0,  0,  1,  1,  1,  1,  1],
   constructedWall: [ 0, 99, 99, 99, 99, 99, 99, 99],
+  road:      [    2500, 2500, 2500, 2500, 2500, 2500, 2500, 2500],
 };
 
 // Real construction costs (energy). Filling a site with this much energy
@@ -47,7 +48,18 @@ export const BUILD_COSTS: Record<string, number> = {
   // Real-Screeps economics: a wall SITE completes for 1 energy (born at
   // 1 hit) -- the real cost is the endless REPAIR budget afterwards.
   constructedWall: 1,
+  road: 300,          // plain; swamp is 1500 -- see siteCost()
 };
+
+export const SWAMP = 2;  // terrain code (0 plain, 1 wall, 2 swamp)
+
+// What a site costs HERE: roads are the one structure whose price depends
+// on the ground under them (real game: plain 300, swamp 1500).
+export function siteCost(world: World, type: string, x: number, y: number): number {
+  const base = BUILD_COSTS[type] ?? 0;
+  if (type === "road" && world.terrain[idx(x, y)] === SWAMP) return base * 5;
+  return base;
+}
 
 
 // The spawn menu: the builds the spawner policy can order (all within the
@@ -66,7 +78,7 @@ export function bodyParts(b: BodySpec): number {
 }
 
 // Structures a creep can stand on; everything else is an obstacle.
-const WALKABLE_STRUCTURES = new Set(["road", "container", "rampart"]);
+const WALKABLE_STRUCTURES = new Set(["road", "container", "rampart", "ruin"]);
 
 function decodeTerrain(terrainStr: string): Uint8Array {
   if (terrainStr.length !== W * H) {
@@ -116,7 +128,24 @@ export type World = {
   sourceEnergy: Map<string, SourceState>;
   energyDelivered: number;
   energyMined: number;   // lifetime harvest total (survives creep deaths)
-  energyWasted: number;  // source energy lost to regen before being harvested
+  energyWasted: number;
+  // Extraction accounting (2026-10-24). energyBanked: what the spawn-sink
+  // absorbed above its capacity (the "consumer" that extraction mode
+  // abstracts away). energySpentSpawning: lifetime creep purchases.
+  energyBanked: number;
+  energySpentSpawning: number;
+  // spawnSink: transfers into the spawn never bounce off a full store; the
+  // surplus is banked instead. ONLY extraction mode sets this.
+  spawnSink?: boolean;
+  // false = this world's construction is decided entirely by its controller
+  // (extraction mode); the legacy auto-placement below stays out of it.
+  autoPlace?: boolean;
+  // Traffic heatmap: fatigue-generating steps per tile (a step by a creep
+  // dragging no load -- empty CARRY only -- costs nothing and is not counted).
+  // Road placement reads this instead of guessing paths.
+  traffic: Float32Array;
+  roadMask?: Uint8Array;
+  roadMaskCount?: number;  // source energy lost to regen before being harvested
   energyUpgraded: number;
   controllerLevel: number;
   controllerProgress: number; // toward the NEXT level (real thresholds)
@@ -148,6 +177,7 @@ export type World = {
   // real game: ceil(amount/1000) per tick, so small piles vanish fast.
   dropped: { id: string; x: number; y: number; amount: number }[];
   dropSeq: number;
+  ruinDecayAt: Map<string, number>;   // ruin id -> tick it vanishes (with its energy)
   // How long the spawn has been too poor to spawn (division-of-labor
   // fallback: past a grace window, harvesters stop trusting the
   // transporters and deliver directly again).
@@ -184,6 +214,7 @@ export function trySpawnCreep(world: World, buildArg: number | BodySpec = 0, rol
     remaining -= take;
     if (remaining === 0) break;
   }
+  world.energySpentSpawning += build.cost;
   world.spawning = {
     readyAt: world.tick + SPAWN_TICKS_PER_PART * bodyParts(build.body),
     body: { ...build.body },
@@ -198,6 +229,8 @@ function chebyshev(ax: number, ay: number, bx: number, by: number): number {
 }
 
 export type LoadOptions = {
+  // false: no legacy auto-placement, at load or ever (extraction mode)
+  autoPlace?: boolean;
   // Rooms with no extensions (e.g. a fresh RCL1 private-server room) give the
   // harvester nothing to do if the spawn starts full; training episodes also
   // want an empty sink to fill. Default matches the real game: spawn full.
@@ -278,6 +311,8 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
   }
 
   // Init structure energy state (server-authoritative)
+  const ruinDecayAt = new Map<string, number>();
+  const liveDropped: { id: string; x: number; y: number; amount: number }[] = [];
   const structureEnergy = new Map<string, { energy: number; capacity: number }>();
   for (const st of room.structures) {
     const cap = defaultEnergyCapacity(st.type);
@@ -331,6 +366,25 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
       const st = structureEnergy.get(id);
       if (st) st.energy = Math.min(energy, st.capacity);
     }
+    // Ruins: modeled as walkable "structures" holding energy, so withdraw,
+    // wealth and the snapshot all see them with no special cases; they never
+    // block a construction site (the real game lets you build over them).
+    for (const r of room.state.ruins ?? []) {
+      if (r.energy <= 0) continue;
+      room.structures.push({ id: r.id, type: "ruin", x: r.x, y: r.y, hits: 0 });
+      structureEnergy.set(r.id, { energy: r.energy, capacity: r.energy });
+      ruinDecayAt.set(r.id, r.decayIn);
+    }
+    // sources as the server shows them: partly mined, regen clock running
+    for (const [id, live] of Object.entries(room.state.sources ?? {})) {
+      const se = sourceEnergy.get(id);
+      if (!se) continue;
+      se.energy = Math.min(live.energy, se.capacity);
+      se.regenAt = se.energy < se.capacity ? Math.max(1, live.regenIn) : null;
+    }
+    for (const d of room.state.dropped ?? []) {
+      if (d.amount > 0) liveDropped.push({ id: `drop-live-${liveDropped.length}`, x: d.x, y: d.y, amount: d.amount });
+    }
   } else {
     const creepSpots = spawn
       ? ringSpots(nav, spawn.x, spawn.y, 1, 5).slice(0, creepCount)
@@ -373,6 +427,9 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     energyDelivered: 0,
     energyMined: 0,
     energyWasted: 0,
+    energyBanked: 0,
+    energySpentSpawning: 0,
+    traffic: new Float32Array(W * H),
     energyUpgraded: 0,
     controllerLevel: room.controller.level ?? 1,
     controllerProgress: room.controller.progress ?? 0,
@@ -381,8 +438,9 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     builtValue: 0,
     spawning: null,
     creepSeq: creeps.length,
-    dropped: [],
-    dropSeq: 0,
+    dropped: liveDropped,
+    dropSeq: liveDropped.length,
+    ruinDecayAt,
     primaryStarvedTicks: 0,
     hostiles: [],
     hostileDamage: 0,
@@ -408,7 +466,8 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
   }
 
 
-  autoPlaceContainer(world);
+  world.autoPlace = opts.autoPlace;
+  autoPlaceContainer(world);   // returns at once when autoPlace === false
   return world;
 }
 
@@ -479,7 +538,7 @@ export function setContainerPlacementMode(mode: "site" | "built" | "hybrid"): vo
 function placeBuiltContainer(world: World, x: number, y: number): boolean {
   if (!inBounds(x, y)) return false;
   if (world.nav[idx(x, y)] === 1) return false;
-  if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
+  if (world.room.structures.some(s => s.x === x && s.y === y && s.type !== "ruin")) return false;
   if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
   const id = `auto-container-${x}-${y}`;
   world.room.structures.push({ id, type: "container", x, y, hits: 0 });
@@ -493,7 +552,7 @@ function placeBuiltContainer(world: World, x: number, y: number): boolean {
 function placeBuiltTower(world: World, x: number, y: number): boolean {
   if (!inBounds(x, y)) return false;
   if (world.nav[idx(x, y)] === 1) return false;
-  if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
+  if (world.room.structures.some(s => s.x === x && s.y === y && s.type !== "ruin")) return false;
   if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
   const id = `auto-tower-${x}-${y}`;
   world.room.structures.push({ id, type: "tower", x, y, hits: 0 });
@@ -536,6 +595,7 @@ function autoPlaceTower(world: World): void {
 }
 
 export function autoPlaceContainer(world: World): void {
+  if (world.autoPlace === false) return;
   if (world.controllerLevel < 2) return;
   const placements = (world.containerPlacements ??= []);
   if (unifiedSlots > 0) {
@@ -651,10 +711,37 @@ export function autoPlaceContainer(world: World): void {
 // A USER build order: place a construction site of `type` at (x,y).
 // Validates the real constraints — RCL structure limits, walkable ground,
 // nothing already there, one project at a time.
+// Road tiles as a bitmap, rebuilt only when the structure list changes.
+function roadMask(world: World): Uint8Array {
+  if (!world.roadMask || world.roadMaskCount !== world.room.structures.length) {
+    const m = new Uint8Array(W * H);
+    for (const st of world.room.structures) if (st.type === "road") m[idx(st.x, st.y)] = 1;
+    world.roadMask = m;
+    world.roadMaskCount = world.room.structures.length;
+  }
+  return world.roadMask;
+}
+
+// Fatigue cost of ENTERING each tile (plain 2, swamp 10, road 1, blocked
+// impassable), rebuilt only when the structure list changes. Pathfinding
+// consults this, so creeps dodge swamps and favor roads like real ones.
+const moveCostCache = new WeakMap<World, { count: number; grid: Uint16Array }>();
+export function moveCostGrid(world: World): Uint16Array {
+  const hit = moveCostCache.get(world);
+  if (hit && hit.count === world.room.structures.length) return hit.grid;
+  const roads = roadMask(world);
+  const grid = new Uint16Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    grid[i] = world.nav[i] === 1 ? 65535 : roads[i] ? 1 : world.terrain[i] === SWAMP ? 10 : 2;
+  }
+  moveCostCache.set(world, { count: world.room.structures.length, grid });
+  return grid;
+}
+
 export function placeSite(world: World, type: string, x: number, y: number,
                           ignoreRcl = false): boolean {
-  const cost = BUILD_COSTS[type];
-  if (!cost || !inBounds(x, y)) return false;
+  if (!BUILD_COSTS[type] || !inBounds(x, y)) return false;
+  const cost = siteCost(world, type, x, y);
   if (!ignoreRcl) {
     const level = Math.min(world.controllerLevel, 8);
     const limit = RCL_LIMITS[type]?.[level - 1] ?? 0;
@@ -663,7 +750,7 @@ export function placeSite(world: World, type: string, x: number, y: number,
     if (count >= limit) return false;
   }
   if (world.nav[idx(x, y)] === 1) return false;
-  if (world.room.structures.some(s => s.x === x && s.y === y)) return false;
+  if (world.room.structures.some(s => s.x === x && s.y === y && s.type !== "ruin")) return false;
   if (world.constructionSites.some(s => s.x === x && s.y === y)) return false;
   world.constructionSites.push({
     id: `site-${++world.siteSeq}`,
@@ -679,6 +766,22 @@ export function placeSite(world: World, type: string, x: number, y: number,
 // Controllers (scripted or trained) decide; only this function mutates.
 export function stepWorld(world: World, intents: Map<string, CreepIntent> = new Map()): SimSnapshot {
   world.tick++;
+
+  // Spawn regeneration (real engine rule, missing until 2026-10-24 and the
+  // reason sim colonies "died" while real ones recovered): while the room's
+  // spawn+extension energy totals under 300, the spawn gains 1 per tick.
+  {
+    let total = 0;
+    let spawnSt: { energy: number; capacity: number } | undefined;
+    for (const st of world.room.structures) {
+      if (st.type !== "spawn" && st.type !== "extension") continue;
+      const se = world.structureEnergy.get(st.id);
+      if (!se) continue;
+      total += se.energy;
+      if (st.type === "spawn" && !spawnSt) spawnSt = se;
+    }
+    if (spawnSt && total < 300 && spawnSt.energy < spawnSt.capacity) spawnSt.energy += 1;
+  }
 
   // Sequential auto-placement checks in periodically: the NEXT container
   // appears only after CONTAINER_SPACING ticks of adaptation to the last.
@@ -716,6 +819,16 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   // Ground energy decays (real rule: ceil(amount/1000) per tick).
   for (const d of world.dropped) d.amount -= Math.max(1, Math.ceil(d.amount / 1000));
   world.dropped = world.dropped.filter(d => d.amount > 0);
+  // ruins vanish (energy and all) when their decay tick arrives or they run dry
+  if (world.ruinDecayAt.size > 0) {
+    const gone = world.room.structures.filter(s => s.type === "ruin" &&
+      (world.tick >= (world.ruinDecayAt.get(s.id) ?? Infinity) || (world.structureEnergy.get(s.id)?.energy ?? 0) <= 0));
+    for (const g of gone) {
+      world.room.structures.splice(world.room.structures.indexOf(g), 1);
+      world.structureEnergy.delete(g.id);
+      world.ruinDecayAt.delete(g.id);
+    }
+  }
 
   // Starvation clock: how long the spawn has been unable to afford the
   // cheapest creep. Brief dips (right after hiring) are normal; sustained
@@ -734,7 +847,10 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       .reduce((a, s) => a + (world.structureEnergy.get(s.id)?.energy ?? 0), 0);
     const towerReady = world.room.structures.some(s => s.type === "tower"
       && (world.structureEnergy.get(s.id)?.energy ?? 0) >= 10);
-    if (funds < 200 || (world.hostiles.length > 0 && !towerReady)) {
+    // (funds no longer end an episode: spawn regeneration refunds a creep
+    // in <=200 ticks, exactly as on the real server)
+    void funds;
+    if (world.hostiles.length > 0 && !towerReady) {
       world.dead = true;
     }
   }
@@ -802,8 +918,16 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   // when loaded (empty CARRYs are weightless, like the real game). MOVE
   // parts recover 2/tick each, applied at end of tick — so a body with
   // MOVEs matching its working parts runs at full speed.
-  const stepFatigue = (c: SimCreep) =>
-    2 * (c.body.work + (c.store > 0 ? c.body.carry : 0));
+  // Real fatigue: each non-MOVE part (empty CARRY excluded) costs 2 on
+  // plain, 10 in swamp, 1 on a road -- measured on the tile just entered.
+  const roads = roadMask(world);
+  const stepFatigue = (c: SimCreep) => {
+    const i = idx(c.x, c.y);
+    const ground = roads[i] ? 1 : world.terrain[i] === SWAMP ? 10 : 2;
+    const load = c.body.work + (c.store > 0 ? c.body.carry : 0);
+    if (load > 0) world.traffic[i] += 1;
+    return ground * load;
+  };
 
   // Vacancy chains: keep executing any move whose target tile is free.
   const pending = new Set(moves);
@@ -882,12 +1006,31 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         const pos = world.room.sources.find(s => s.id === intent.sourceId);
         if (!src || !pos || src.blocked) break;
         if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
-        const amount = Math.min(HARVEST_PER_TICK * creep.body.work, src.energy,
-                                creep.storeCapacity - creep.store);
+        // Real rule: a creep mines 2/WORK regardless of cargo space; what it
+        // can't hold DROPS on its own tile -- straight into a container
+        // standing there, else onto the ground (static mining).
+        const amount = Math.min(HARVEST_PER_TICK * creep.body.work, src.energy);
+        const kept = Math.min(amount, creep.storeCapacity - creep.store);
+        let overflow = amount - kept;
         src.energy -= amount;
-        creep.store += amount;
+        creep.store += kept;
         creep.mined += amount;
         world.energyMined += amount;
+        if (overflow > 0) {
+          const under = world.room.structures.find(s => s.type === "container"
+            && s.x === creep.x && s.y === creep.y);
+          const cst = under ? world.structureEnergy.get(under.id) : undefined;
+          if (cst) {
+            const into = Math.min(overflow, cst.capacity - cst.energy);
+            cst.energy += into;
+            overflow -= into;
+          }
+          if (overflow > 0) {
+            const pile = world.dropped.find(d => d.x === creep.x && d.y === creep.y);
+            if (pile) pile.amount += overflow;
+            else world.dropped.push({ id: `drop-${++world.dropSeq}`, x: creep.x, y: creep.y, amount: overflow });
+          }
+        }
         break;
       }
       case "build": {
@@ -927,13 +1070,18 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         const pos = world.room.structures.find(s => s.id === intent.structureId);
         if (!st || !pos) break;
         if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
-        const amount = Math.min(creep.store, st.capacity - st.energy);
+        const sink = !!world.spawnSink && pos.type === "spawn";
+        const amount = sink ? creep.store : Math.min(creep.store, st.capacity - st.energy);
         // fill fraction BEFORE the deposit: the marginal value of energy in
         // a container falls as it fills (need-weighted rewards).
         if (pos.type === "container" && st.capacity > 0) {
           creep.fillDeposit += amount * (st.energy / st.capacity);
         }
         st.energy += amount;
+        if (sink && st.energy > st.capacity) {
+          world.energyBanked += st.energy - st.capacity;
+          st.energy = st.capacity;
+        }
         creep.store -= amount;
         creep.delivered += amount;
         creep.deliveredBy[pos.type] = (creep.deliveredBy[pos.type] ?? 0) + amount;

@@ -5,8 +5,8 @@
 // (Screeps itself gives bots findClosestByPath/moveTo, so pathing is not
 // part of what a policy should have to learn).
 import type { CreepIntent, SimCreep } from "../shared.js";
-import { bfsDistanceField, idx, stepToward } from "./path.js";
-import { BUILD_RANGE, UPGRADE_RANGE, type World } from "./world.js";
+import { idx, stepToward, weightedField } from "./path.js";
+import { BUILD_RANGE, UPGRADE_RANGE, moveCostGrid, type World } from "./world.js";
 
 export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance";
 
@@ -54,16 +54,20 @@ export function primarySinkFree(world: World): boolean {
 // — and therefore nav — can differ. Cache per world instance: a field
 // computed for one episode's geometry must never leak into the next.
 const fieldCache = new WeakMap<World, Map<string, Int32Array>>();
+// fields go stale when construction changes the ground (a new extension
+// blocks a tile; a new road makes one cheap) -- keyed by structure count
+const fieldVersion = new WeakMap<World, number>();
 
 export function fieldTo(world: World, targetId: string, x: number, y: number): Int32Array {
   let fields = fieldCache.get(world);
-  if (!fields) {
+  if (!fields || fieldVersion.get(world) !== world.room.structures.length) {
     fields = new Map();
     fieldCache.set(world, fields);
+    fieldVersion.set(world, world.room.structures.length);
   }
   let f = fields.get(targetId);
   if (!f) {
-    f = bfsDistanceField(world.nav, x, y);
+    f = weightedField(moveCostGrid(world), [idx(x, y)]).dist;
     fields.set(targetId, f);
   }
   return f;

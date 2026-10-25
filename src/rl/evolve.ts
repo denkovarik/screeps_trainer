@@ -35,9 +35,17 @@ function output(c: SimCreep): number {
   return Object.values(c.deliveredBy).reduce((a, b) => a + b, 0);
 }
 
+// Extraction mode (Dennis, 2026-10-24): a static miner parked on a container
+// needs no CARRY at all -- the real game drops the overflow where it stands.
+// Off by default so the colony modes keep breeding haulers-that-also-mine.
+export let carrylessMiners = false;
+export function setCarrylessMiners(v: boolean): void { carrylessMiners = v; }
+
 function valid(role: CreepRole, g: Genome): boolean {
   const parts = g.work + g.carry + g.move;
-  if (parts < 2 || parts > MAX_PARTS || g.move < 1 || g.carry < 1) return false;
+  const carryOk = g.carry >= 1 || (role === "harvester" && carrylessMiners && g.carry === 0);
+  if (g.work < 0 || g.carry < 0 || g.move < 0) return false;
+  if (parts < 2 || parts > MAX_PARTS || g.move < 1 || !carryOk) return false;
   if (role === "transporter") return g.work === 0;
   return g.work >= 1;
 }
@@ -47,7 +55,14 @@ export class BodyEvolver {
   private alive = new Map<string, { role: CreepRole; genome: Genome; born: number; last: SimCreep }>();
 
   constructor(seed?: Record<string, Elite[]>) {
-    if (seed) this.pools = seed;
+    if (seed) {
+      // a saved pool may predate a validity rule: never resurrect a genome
+      // the current rules would refuse to breed
+      this.pools = {};
+      for (const [role, pool] of Object.entries(seed)) {
+        this.pools[role] = pool.filter(e => valid(role as CreepRole, e.genome));
+      }
+    }
   }
 
   // Watch the world each tick: adopt newborns, finalize the vanished (TTL
@@ -107,19 +122,26 @@ export class BodyEvolver {
 
   // Next body for a spawn of this role, within `budget` energy.
   // greedy=true (evals, the live server) always plays the champion.
-  proposeBody(role: CreepRole, budget: number, greedy = false): Genome {
-    const pool = (this.pools[role] ?? []).filter(e => bodyCostOf(e.genome) <= budget);
+  // requireCarry: a miner whose source has no container yet must be able to
+  // carry its harvest home -- a carry-less one just drops it to decay on the
+  // ground (Dennis, 2026-10-24: "why are the harvesters dropping energy").
+  proposeBody(role: CreepRole, budget: number, greedy = false, requireCarry = false): Genome {
+    const ok = (g: Genome) => bodyCostOf(g) <= budget && (!requireCarry || g.carry > 0);
+    const pool = (this.pools[role] ?? []).filter(e => ok(e.genome));
     if (greedy && pool.length > 0) return { ...pool[0].genome };
-    if (pool.length === 0 || Math.random() < FRESH_RATE) return this.random(role, budget);
+    if (pool.length === 0 || Math.random() < FRESH_RATE) return this.random(role, budget, requireCarry);
     const parent = pool[Math.floor(Math.random() * pool.length)].genome;
-    return Math.random() < MUTATE_RATE ? this.mutate(role, parent, budget) : { ...parent };
+    const child = Math.random() < MUTATE_RATE ? this.mutate(role, parent, budget) : { ...parent };
+    return ok(child) ? child : this.random(role, budget, requireCarry);
   }
 
-  private random(role: CreepRole, budget: number): Genome {
+  private random(role: CreepRole, budget: number, requireCarry = false): Genome {
     for (let i = 0; i < 50; i++) {
       const g: Genome = role === "transporter"
         ? { work: 0, carry: 1 + Math.floor(Math.random() * 8), move: 1 + Math.floor(Math.random() * 8) }
-        : { work: 1 + Math.floor(Math.random() * 5), carry: 1 + Math.floor(Math.random() * 5), move: 1 + Math.floor(Math.random() * 4) };
+        : { work: 1 + Math.floor(Math.random() * 5),
+            carry: (role === "harvester" && carrylessMiners && !requireCarry ? 0 : 1) + Math.floor(Math.random() * 5),
+            move: 1 + Math.floor(Math.random() * 4) };
       if (valid(role, g) && bodyCostOf(g) <= budget) return g;
     }
     // budget too tight for anything fancy: survival build
