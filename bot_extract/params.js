@@ -29,6 +29,21 @@ module.exports = {
     "sendMargin": 5
   },
   "reserve": 0.25,
+  "minerMode": "learned",
+  "miner": {
+    "options": [
+      "to_link",
+      "to_container",
+      "carry_home",
+      "wait"
+    ],
+    "optionTicks": 25,
+    "fillEdges": [
+      0.5,
+      0.9
+    ],
+    "numStates": 432
+  },
   "builder": {
     "options": [
       "fetch_store",

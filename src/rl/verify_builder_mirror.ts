@@ -115,6 +115,21 @@ for (const v of [0, 0.1, 0.5, 0.89, 0.9, 1, 49, 50, 299, 300, 5000]) {
   if (levelBucket(v, AMOUNT_EDGES) !== hauler.levelBucket(v, AMOUNT_EDGES)) fail(`levelBucket(amount) differs at ${v}`);
   if (levelBucket(v, TOWER_EDGES) !== hauler.levelBucket(v, TOWER_EDGES)) fail(`levelBucket(tower) differs at ${v}`);
 }
+// 6. the miner's encoder and option masks (miner_policy.ts <-> roles.js _miner)
+{
+  const { NUM_MINER_STATES, decodeMinerState, encodeMinerState, validMinerOptions, fillBucket } = await import("./miner_policy.js");
+  const mb = require(path.resolve(process.cwd(), "bot_extract", "roles.js"))._miner;
+  for (let st = 0; st < NUM_MINER_STATES; st++) {
+    const f = decodeMinerState(st);
+    if (encodeMinerState(f) !== st) fail(`miner encode/decode mismatch at ${st}`);
+    if (mb.encodeMinerState(f) !== st) fail(`bot miner encode differs at ${st}`);
+  }
+  for (const link of [false, true]) for (const container of [false, true]) for (const carries of [false, true]) for (const hasEnergy of [false, true]) {
+    const ctx = { link, container, carries, hasEnergy };
+    if (validMinerOptions(ctx).join(",") !== mb.validMinerOptions(ctx).join(",")) fail(`validMinerOptions differ ${JSON.stringify(ctx)}`);
+  }
+  for (const v of [0, 0.49, 0.5, 0.89, 0.9, 1]) if (fillBucket(v) !== mb.minerFill(v)) fail(`miner fill bucket differs at ${v}`);
+}
 console.log(failures === 0 ? `mirror OK: ${NUM_BUILDER_STATES} builder states, ${BUILD_ORDERS.length} orders x 500 site sets, ` +
   `${NUM_PLANNER_STATES} planner states, ${NUM_HAULER_STATES} hauler states agree` : `${failures} failures`);
 process.exit(failures ? 1 : 0);

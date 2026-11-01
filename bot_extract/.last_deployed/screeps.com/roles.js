@@ -278,6 +278,87 @@ function minerDeposit(creep, cont, onCont) {
   return true;
 }
 
+// The LEARNED miner (2026-11-01), mirroring src/rl/miner_policy.ts and
+// ExtractRun.minerChoice: every MP.optionTicks a miner at its source picks
+// where the harvest goes -- the link beside it, the container, home on foot,
+// or wait -- from the Q-table in q_miner.js, read off relative features.
+// Dropping is not forbidden here (it was priced in training). Without a
+// table (or params.minerMode 'rule') minerDeposit's link-first rule plays.
+var qMiner = null;
+try { qMiner = require('q_miner'); } catch (e4) { qMiner = null; }
+var MP = params.miner || { optionTicks: 25, fillEdges: [0.5, 0.9], numStates: 432 };
+var M_TO_LINK = 0, M_TO_CONTAINER = 1, M_CARRY_HOME = 2, M_WAIT = 3;
+function minerFill(frac) {
+  for (var i = 0; i < MP.fillEdges.length; i++) if (frac < MP.fillEdges[i]) return i;
+  return MP.fillEdges.length;
+}
+function encodeMinerState(f) {
+  var s = f.linkAdj ? 1 : 0;
+  s = s * 3 + f.linkFill;
+  s = s * 2 + (f.linkSends ? 1 : 0);
+  s = s * 3 + f.contFill;
+  s = s * 2 + (f.storeFull ? 1 : 0);
+  s = s * 3 + f.baseFill;
+  s = s * 2 + (f.haulers ? 1 : 0);
+  return s;
+}
+function validMinerOptions(ctx) {
+  var v = [];
+  if (ctx.link) v.push(M_TO_LINK);
+  if (ctx.container) v.push(M_TO_CONTAINER);
+  if (ctx.carries && ctx.hasEnergy) v.push(M_CARRY_HOME);
+  v.push(M_WAIT);
+  return v;
+}
+function minerLearnedOn() {
+  return !!(qMiner && qMiner.q && qMiner.numStates === MP.numStates && params.minerMode === 'learned');
+}
+function noteMinerPick(a) {
+  var st = Memory.extract.minerPicks || (Memory.extract.minerPicks = { link: 0, container: 0, home: 0, wait: 0 });
+  var key = ['link', 'container', 'home', 'wait'][a];
+  st[key] = (st[key] || 0) + 1;
+}
+function runLearnedMiner(creep, src, cont) {
+  var m = creep.memory, room = creep.room;
+  var frac = function (o) { var c = o.store.getCapacity(RESOURCE_ENERGY); return c > 0 ? o.store.getUsedCapacity(RESOURCE_ENERGY) / c : 1; };
+  var link = creep.pos.findInRange(FIND_MY_STRUCTURES, 1, { filter: { structureType: STRUCTURE_LINK } })[0] || null;
+  var near = cont && cheb(cont.pos, creep.pos) <= 1 ? cont : null;
+  var used = creep.store.getUsedCapacity(RESOURCE_ENERGY), cap = creep.store.getCapacity(RESOURCE_ENERGY);
+  var f = {
+    linkAdj: !!link,
+    linkFill: link ? minerFill(frac(link)) : 2,
+    linkSends: link ? linkTargetOf(room, link) !== null : false,
+    contFill: near ? minerFill(frac(near)) : 2,
+    storeFull: used + partCount(creep, WORK) * HARVEST_POWER > cap,
+    baseFill: minerFill(room.energyCapacityAvailable > 0 ? room.energyAvailable / room.energyCapacityAvailable : 1),
+    haulers: room.find(FIND_MY_CREEPS, { filter: function (c) { return c.memory.role === 'transporter'; } }).length > 0
+  };
+  var valid = validMinerOptions({ link: !!link, container: !!near, carries: cap > 0, hasEnergy: used > 0 });
+  var opt = m.mopt;
+  if (opt && (valid.indexOf(opt.a) === -1 || (opt.a !== M_CARRY_HOME && Game.time - opt.t0 >= MP.optionTicks) ||
+              (opt.a === M_CARRY_HOME && used === 0))) opt = null;
+  if (!opt) {
+    var s = encodeMinerState(f), base = s * qMiner.numActions, a = valid[0];
+    for (var i = 1; i < valid.length; i++) if (qMiner.q[base + valid[i]] > qMiner.q[base + a]) a = valid[i];
+    noteMinerPick(a);
+    opt = m.mopt = { a: a, t0: Game.time };
+  }
+  m.parked = !!(near && creep.pos.isEqualTo(near.pos));
+  if (opt.a === M_TO_LINK) {
+    if (used > 0) creep.transfer(link, RESOURCE_ENERGY);
+    if (src.energy > 0) creep.harvest(src);
+  } else if (opt.a === M_TO_CONTAINER) {
+    if (!m.parked && used > 0) creep.transfer(near, RESOURCE_ENERGY);
+    if (src.energy > 0) creep.harvest(src);
+  } else if (opt.a === M_CARRY_HOME) {
+    m.mode = 'dump';   // runMiner's "away" branch walks it home from the next tick on
+    m.parked = false;
+    var sink = deliveryTarget(creep);
+    if (sink) { if (cheb(creep.pos, sink.pos) <= 1) creep.transfer(sink, RESOURCE_ENERGY); else smartMove(creep, sink); }
+  }
+  // M_WAIT: stand still
+}
+
 function runMiner(creep) {
   var m = creep.memory;
   var src = m.srcId ? Game.getObjectById(m.srcId) : null;
@@ -306,11 +387,12 @@ function runMiner(creep) {
   }
   if (cont) {
     var onIt = creep.pos.isEqualTo(cont.pos);
-    if (onIt) { m.parked = true; if (!minerDeposit(creep, cont, true)) creep.harvest(src); return; }
+    if (onIt) { if (minerLearnedOn()) return runLearnedMiner(creep, src, cont); m.parked = true; if (!minerDeposit(creep, cont, true)) creep.harvest(src); return; }
     var taken = cont.pos.lookFor(LOOK_CREEPS).length > 0;
     if (!taken) { smartMove(creep, cont.pos); return; }
   }
   if (cheb(creep.pos, src.pos) <= 1) {
+    if (minerLearnedOn()) return runLearnedMiner(creep, src, cont);
     if (src.energy > 0 && !minerDeposit(creep, cont, false)) creep.harvest(src);
     return;
   }
@@ -962,5 +1044,6 @@ module.exports = {
   _builder: { encodeState: encodeState, bucket: bucket, validOptions: validOptions, pickSite: pickSite, chooseOption: chooseOption,
               siteScore: siteScore, sampleSite: sampleSite, bucketClass: bucketClass, siteBucket: siteBucket },
   _planner: { encodePlannerState: encodePlannerState, fractionBucket: fractionBucket },
-  _hauler: { encodeHaulerState: encodeHaulerState, levelBucket: levelBucket, validHaulerOptions: validHaulerOptions }
+  _hauler: { encodeHaulerState: encodeHaulerState, levelBucket: levelBucket, validHaulerOptions: validHaulerOptions },
+  _miner: { encodeMinerState: encodeMinerState, validMinerOptions: validMinerOptions, minerFill: minerFill }
 };
