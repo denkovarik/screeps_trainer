@@ -179,6 +179,30 @@ function pickSource(creep) {
   return best;
 }
 
+// Where a mining creep puts its harvest -- NEVER on the ground (2026-11-01,
+// mirrors ExtractRun.deposit): the container under a parked miner takes the
+// overflow; a container beside it gets the load (transfer + harvest run in the
+// same tick); with nowhere to put a harvest that no longer fits, the miner
+// walks the load to the base. Returns true when it did that INSTEAD of mining.
+// (The link step of the sim's rule arrives with the bot's link support.)
+function minerDeposit(creep, cont, onCont) {
+  var free = creep.store.getFreeCapacity(RESOURCE_ENERGY);
+  if (creep.store.getCapacity(RESOURCE_ENERGY) === 0) return false;
+  if (onCont && cont.store.getFreeCapacity(RESOURCE_ENERGY) > 0) return false;
+  if (cont && !onCont && cheb(creep.pos, cont.pos) <= 1 && cont.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
+      creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
+    creep.transfer(cont, RESOURCE_ENERGY);
+    return false;
+  }
+  if (free >= partCount(creep, WORK) * HARVEST_POWER) return false;   // the harvest still fits
+  creep.memory.mode = 'dump';
+  var sink = deliveryTarget(creep);
+  if (!sink) return true;   // base full too: stop mining rather than drop
+  if (cheb(creep.pos, sink.pos) <= 1) creep.transfer(sink, RESOURCE_ENERGY);
+  else smartMove(creep, sink);
+  return true;
+}
+
 function runMiner(creep) {
   var m = creep.memory;
   var src = m.srcId ? Game.getObjectById(m.srcId) : null;
@@ -190,9 +214,13 @@ function runMiner(creep) {
   }
   var cont = containerAt(src);
   m.parked = false;
-  // Until a container stands by the source, a miner with CARRY walks its
-  // load home instead of dumping it to decay on the ground.
-  if (!cont && creep.store.getCapacity(RESOURCE_ENERGY) > 0 && mode(creep) === 'dump') {
+  // Until a container stands by the source -- or whenever no hauler is alive
+  // (emergency: the miners fund the next hauler) -- a miner with CARRY walks
+  // its load home instead of dumping it to decay on the ground.
+  var noHaulers = creep.room.find(FIND_MY_CREEPS, { filter: function (c) { return c.memory.role === 'transporter'; } }).length === 0;
+  // ...or it walked off to deliver because it had nowhere to put a harvest (minerDeposit)
+  var away = cont && !creep.pos.isEqualTo(cont.pos) && cheb(creep.pos, src.pos) > 1;
+  if ((!cont || noHaulers || away) && creep.store.getCapacity(RESOURCE_ENERGY) > 0 && mode(creep) === 'dump') {
     var sink = deliveryTarget(creep);
     if (sink) {
       if (cheb(creep.pos, sink.pos) <= 1) { creep.transfer(sink, RESOURCE_ENERGY); return; }
@@ -203,12 +231,12 @@ function runMiner(creep) {
   }
   if (cont) {
     var onIt = creep.pos.isEqualTo(cont.pos);
-    if (onIt) { m.parked = true; creep.harvest(src); return; }
+    if (onIt) { m.parked = true; if (!minerDeposit(creep, cont, true)) creep.harvest(src); return; }
     var taken = cont.pos.lookFor(LOOK_CREEPS).length > 0;
     if (!taken) { smartMove(creep, cont.pos); return; }
   }
   if (cheb(creep.pos, src.pos) <= 1) {
-    if (src.energy > 0) creep.harvest(src);
+    if (src.energy > 0 && !minerDeposit(creep, cont, false)) creep.harvest(src);
     return;
   }
   // head for a free adjacent tile (remembered, re-picked if someone took it)
@@ -273,7 +301,8 @@ var HP = params.hauler || { options: ['load_nearest', 'load_fullest', 'wait', 'd
                             baseEdges: [0.5, 0.9], bufferEdges: [0.25, 0.75], amountEdges: [50, 300], towerEdges: [0.5, 0.9], repairEdge: 0.5,
                             storeMin: 50, optionTickCap: 200, waitTicks: 50, numStates: 2592 };
 if (!HP.towerEdges) { HP.towerEdges = [0.5, 0.9]; HP.repairEdge = 0.5; }   // params from before the tower feature
-var H_LOAD_NEAREST = 0, H_LOAD_FULLEST = 1, H_WAIT = 2, H_DUMP_BASE = 3, H_DUMP_BUFFER = 4, H_DUMP_TOWER = 5;
+var H_LOAD_NEAREST = 0, H_LOAD_FULLEST = 1, H_WAIT = 2, H_DUMP_BASE = 3, H_DUMP_BUFFER = 4, H_DUMP_TOWER = 5,
+    H_DUMP_LINK = 6, H_LOAD_LINK = 7;   // link options (2026-11-01); ctx.linkFree / ctx.linkLoad gate them
 
 function levelBucket(frac, edges) {
   for (var i = 0; i < edges.length; i++) if (frac < edges[i]) return i;
@@ -290,6 +319,7 @@ function encodeHaulerState(f) {
   s = s * 2 + (f.bigCarry ? 1 : 0);
   s = s * 3 + f.towerFill;
   s = s * 2 + (f.repairNeeded ? 1 : 0);
+  if (HP.numStates >= 5184) s = s * 2 + (f.linkReady ? 1 : 0);   // link-aware tables (2026-11-01)
   return s;
 }
 
@@ -297,12 +327,14 @@ function validHaulerOptions(f, ctx) {
   var v = [];
   if (!f.loaded) {
     if (ctx.anyStore) { v.push(H_LOAD_NEAREST); v.push(H_LOAD_FULLEST); }
+    if (ctx.linkLoad) v.push(H_LOAD_LINK);
     v.push(H_WAIT);
     return v;
   }
   if (ctx.baseFree) v.push(H_DUMP_BASE);
   if (ctx.bufferFree) v.push(H_DUMP_BUFFER);
   if (ctx.towerFree) v.push(H_DUMP_TOWER);
+  if (ctx.linkFree) v.push(H_DUMP_LINK);
   return v.length ? v : [H_DUMP_BASE];
 }
 

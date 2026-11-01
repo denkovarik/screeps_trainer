@@ -47,6 +47,10 @@ import { BuilderPolicy, BUILD_ORDERS, BUILDER_OPTIONS, OPT_BUILD, OPT_FETCH_SOUR
          type BuilderFeatures, type BuilderCosts, type BuilderMode, type BuildOrder } from "./builder_policy.js";
 import { BuildPlanner, PLAN_CLASSES, PLANNER_OPTION_CAP, BANK_CAPPED, fractionBucket, encodePlannerState,
          type PlannerFeatures } from "./build_planner.js";
+import { HARVEST_PER_TICK, LINK_LOSS_RATIO } from "../sim/world.js";
+import { MinerPolicy, minerModeFromEnv, MINER_OPTIONS, M_TO_LINK, M_TO_CONTAINER, M_CARRY_HOME, M_WAIT, MINER_OPTION_TICKS,
+         HAUL_LOAD, fillBucket, encodeMinerState, validMinerOptions,
+         type MinerFeatures, type MinerMode } from "./miner_policy.js";
 import { RCL_LIMITS, setInvadersEnabled, setInvaderMode, setContainerDecay, TOWER_RESERVE, BUILD_COSTS } from "../sim/world.js";
 
 // Room hazards the real game has and the tower answers: invader raids
@@ -54,7 +58,7 @@ import { RCL_LIMITS, setInvadersEnabled, setInvaderMode, setContainerDecay, TOWE
 // in extraction mode so a tower is priced at what it saves; EXTRACT_HAZARDS=off
 // reproduces the hazard-free numbers of 2026-10-24/25.
 export const HAZARDS = (process.env.EXTRACT_HAZARDS ?? "on").toLowerCase() !== "off";
-import { HaulerPolicy, HAULER_OPTIONS, H_LOAD_NEAREST, H_LOAD_FULLEST, H_WAIT, H_DUMP_BASE, H_DUMP_BUFFER, H_DUMP_TOWER,
+import { HaulerPolicy, HAULER_OPTIONS, H_LOAD_NEAREST, H_LOAD_FULLEST, H_WAIT, H_DUMP_BASE, H_DUMP_BUFFER, H_DUMP_TOWER, H_DUMP_LINK, H_LOAD_LINK,
          HAULER_OPTION_CAP, WAIT_TICKS, BASE_EDGES, BUFFER_EDGES, AMOUNT_EDGES, TOWER_EDGES, REPAIR_EDGE, maintenanceShaping,
          levelBucket, encodeHaulerState,
          validHaulerOptions, haulerModeFromEnv, type HaulerFeatures, type HaulerContext, type HaulerMode } from "./hauler_policy.js";
@@ -106,16 +110,31 @@ export type EpisodeStats = {
   // the hazards (on unless EXTRACT_HAZARDS=off): raids landed, invaders the
   // tower shot, wealth the invaders destroyed, containers that decayed away
   raids: number; invadersKilled: number; hostileDamage: number; containersLost: number;
+  // links: energy that left a link, energy the 3% loss ate, energy miners and
+  // haulers put into links, energy creeps took out of links; reserve: the
+  // time-averaged fill of containers + links (-1 without any)
+  linkSent: number; linkLost: number; linkFedMiners: number; linkFedHaulers: number; linkTaken: number;
+  reserveAvg: number;
+  dropped: number;        // harvest energy that fell on the ground this episode
+  haulerTiles: number;    // tiles walked by haulers this episode
+  // hauling per TASK (Dennis, 2026-11-01: "what we care about is how far they
+  // walk per task"): energy haulers put anywhere (base, tower, containers,
+  // links), loads delivered (a trip ends when the hauler empties), hauler-ticks
+  haulerDelivered: number; haulerTrips: number; haulerCreepTicks: number;
+  minerPicks: Record<string, number>;   // the learned miner's choices this episode
 };
 
 // One committed hauler option (semi-MDP), with the per-creep counters its
 // reward is computed from and the target the trip committed to.
 type HOpt = { action: number; state: number; reward: number; gammaPow: number; ticks: number; loaded: boolean;
               targetId: string | null };
+// One committed miner option, and the per-miner counters its reward reads.
+type MOpt = { action: number; state: number; reward: number; gammaPow: number; ticks: number; wasAway: boolean };
+type MCounters = { link: number; cont: number; base: number; dropped: number; x: number; y: number };
 // per-transporter delivery counters at the last tick, for the need-weighted
 // value stream (kept for EVERY transporter, scripted or learned, so the two
 // classes are measured alike)
-type HCounters = { base: number; tower: number; cont: number; fillDep: number; wCont: number; fillW: number };
+type HCounters = { base: number; tower: number; cont: number; fillDep: number; wCont: number; fillW: number; x: number; y: number };
 
 // One committed builder option (semi-MDP): the decision, the state it was
 // taken in, the discounted return so far, and the trip's chosen targets.
@@ -262,6 +281,31 @@ export type Knob = { name: string; arms: Arm[] };
 // its arms, untried first), the others exploit. report(): credit the
 // explored arm with the episode's score (running mean, then EMA).
 export const SPAWN_WAIT_ARMS = ["0", "0.5", "0.8", "1"] as const;
+// LINKS (2026-11-01). minerLink: what a miner standing beside a link does
+// with its harvest -- "link" fills the link first (the container takes the
+// overflow), "spill" fills the container first and the link only once the
+// container is 3/4 full, "off" ignores links. linkSend: how much energy a link
+// gathers before it fires (800 = full). Both are colony trade-offs credited
+// with the episode score, like the quotas.
+// 2026-11-01: "link" is now the RULE (Dennis's design, and it measured best
+// on score and distance per delivery); the other arms stay in the code for evals
+export const MINER_LINK_ARMS = ["link"] as const;
+export const LINK_SEND_ARMS = ["400", "100", "800"] as const;
+// RESERVE (Dennis, 2026-11-01: "always keep a reserve in the containers for
+// building projects and refilling the spawn"): upgraders may draw on the
+// containers + links only while those hold more than this fraction of their
+// capacity; one upgrader is always fed so the controller never starves.
+// Builders and haulers may use the reserve -- that is what it is for.
+export const RESERVE_ARMS = ["0.25", "0", "0.1", "0.5"] as const;
+// DROPPED ENERGY and HAULER TRAVEL (Dennis, 2026-11-01: "in no circumstance
+// should a miner drop energy on the ground ... there should be a penalty for
+// it", "minimize the distance haulers have to travel"). DROP_W: extra score
+// charged per energy that a harvest dropped on the ground (on top of what
+// decay already takes). TRAVEL_W: hauler-reward charge per tile a hauler moves.
+export const DROP_W = parseFloat(process.env.EXTRACT_DROP_W ?? "1");
+export const TRAVEL_W = parseFloat(process.env.EXTRACT_TRAVEL_W ?? "0.5");
+export const SPILL_FILL = 0.75;      // minerLink "spill": container fill before the link gets energy
+export const LINK_SEND_MARGIN = 5;   // a link only sends to one at least this much closer (travel cost) to the consumers
 
 export class Knobs {
   knobs: Knob[] = [];
@@ -390,15 +434,27 @@ export class ExtractRun {
   // maintenance averages for the episode report (tower fill, structure health)
   private towerFillSum = 0; private towerTicks = 0; private healthSum = 0; private healthTicks = 0;
   private minerTicks = 0; private minerIdleTicks = 0;
+  private reserveSum = 0; private reserveTicks = 0;
+  private linkFedMiners = 0; private linkFedHaulers = 0; private linkTaken = 0;
+  private haulerTiles = 0; private haulerDelivered = 0; private haulerTrips = 0; private haulerCreepTicks = 0;
+  private haulerHadLoad = new Map<string, boolean>();
+  // the learnable miner class (miner_policy.ts)
+  miner: MinerPolicy;
+  readonly minerMode: MinerMode;
+  private mopts = new Map<string, MOpt>();
+  private mlast = new Map<string, MCounters>();
 
   constructor(roomPath: string, episodes = 300, maxTicks = 10000,
-              opts: { resume?: boolean; epsilon?: number; builder?: BuilderPolicy; planner?: BuildPlanner; hauler?: HaulerPolicy } = {}) {
+              opts: { resume?: boolean; epsilon?: number; builder?: BuilderPolicy; planner?: BuildPlanner; hauler?: HaulerPolicy; miner?: MinerPolicy } = {}) {
     this.roomPath = roomPath;
     this.room = path.basename(roomPath).replace(/\.live\.json$|\.json$/, "");
     this.episodes = episodes;
     this.maxTicks = maxTicks;
     this.saveFile = path.resolve(process.cwd(), `policies/extract.${this.room}.json`);
-    setCarrylessMiners(true);
+    // miners always carry (Dennis, 2026-11-01): a carry-less miner can only drop
+    // its harvest -- it cannot fill a link, and cannot refill the spawn when the
+    // haulers are gone
+    setCarrylessMiners(false);
     this.evolver = new BodyEvolver();
     const probe = loadWorld(roomPath, { autoPlace: false });
     this.slots = probe.room.sources.reduce((s, src) => s + walkableAround(probe, src.x, src.y).length, 0);
@@ -432,12 +488,17 @@ export class ExtractRun {
     // in ticks a tile must repay its build price within (saved fatigue per
     // tick x payback >= price), or none. Trained at the 60k horizon.
     this.knobs.add("heatRoads", [...HEAT_ARMS]);
+    this.knobs.add("minerLink", [...MINER_LINK_ARMS]);
+    this.knobs.add("linkSend", [...LINK_SEND_ARMS]);
+    this.knobs.add("reserve", [...RESERVE_ARMS]);
     this.epsilon = opts.epsilon ?? 0.8;
     this.builderMode = builderModeFromEnv();
     this.builder = opts.builder ?? new BuilderPolicy(undefined, this.readonly || this.builderMode !== "learned");
     this.planner = opts.planner ?? new BuildPlanner(undefined, this.readonly || !this.plannerLearns);
     this.haulerMode = haulerModeFromEnv();
     this.hauler = opts.hauler ?? new HaulerPolicy(undefined, this.readonly || this.haulerMode !== "learned");
+    this.minerMode = minerModeFromEnv();
+    this.miner = opts.miner ?? new MinerPolicy(undefined, this.readonly || this.minerMode !== "learned");
     if (opts.resume !== false) this.loadSave();
     // SHOWCASE (viewer while a headless run trains): play the save's best
     // arms and champion bodies, never write the save, and re-read it at
@@ -501,8 +562,17 @@ export class ExtractRun {
     this.haulerValue = 0;
     this.towerFillSum = 0; this.towerTicks = 0; this.healthSum = 0; this.healthTicks = 0;
     this.minerTicks = 0; this.minerIdleTicks = 0;
+    this.reserveSum = 0; this.reserveTicks = 0;
+    this.linkFedMiners = 0; this.linkFedHaulers = 0; this.linkTaken = 0;
+    this.haulerTiles = 0; this.haulerDelivered = 0; this.haulerTrips = 0; this.haulerCreepTicks = 0;
+    this.haulerHadLoad.clear();
+    this.prebuild(world);
     this.hauler.resetPicks();
     if (this.readonly) { try { this.hauler.load(); } catch { /* mid-write */ } }
+    this.mopts.clear();
+    this.mlast.clear();
+    this.miner.resetPicks();
+    if (this.readonly) { try { this.miner.load(); } catch { /* mid-write */ } }
     this.startWealth = wealth(world);
     this.lastWealth = this.startWealth;
     this.upkeep = 0;
@@ -515,6 +585,23 @@ export class ExtractRun {
     this.builderProgress = 0;
     this.builder.resetPicks();
     if (this.readonly) { try { this.builder.load(); } catch { /* mid-write */ } }
+  }
+
+  // EXTRACT_PREBUILD=link[,tower,...]: complete the snapshot's construction
+  // sites of these types before the episode starts -- training how to USE a
+  // structure the human has ordered (2026-11-01: the two link sites) without
+  // spending most episodes waiting for builders to finish it.
+  private prebuild(world: World): void {
+    const types = (process.env.EXTRACT_PREBUILD ?? "").split(",").map(t => t.trim()).filter(Boolean);
+    if (!types.length) return;
+    for (const site of [...world.constructionSites]) {
+      if (!types.includes(site.type)) continue;
+      const id = `built-${site.id}`;
+      world.room.structures.push({ id, type: site.type, x: site.x, y: site.y, hits: 0 });
+      if (site.type !== "road" && site.type !== "container" && site.type !== "rampart") world.nav[idx(site.x, site.y)] = 1;
+      world.structureEnergy.set(id, { energy: 0, capacity: site.type === "link" ? 800 : site.type === "tower" ? 1000 : 0 });
+      world.constructionSites = world.constructionSites.filter(s2 => s2 !== site);
+    }
   }
 
   // one container per source, always (Dennis: "the minimum number of
@@ -688,7 +775,7 @@ export class ExtractRun {
   }
 
   netScore(world: World): number {
-    return wealth(world) - this.startWealth - this.upkeep;
+    return wealth(world) - this.startWealth - this.upkeep - DROP_W * world.energyDropped;
   }
 
   private endEpisode(): void {
@@ -724,12 +811,23 @@ export class ExtractRun {
       minerIdle: this.minerTicks ? this.minerIdleTicks / this.minerTicks : 0,
       healthAvg: this.healthTicks ? this.healthSum / this.healthTicks : -1,
       raids: world.raids, invadersKilled: world.invadersKilled, hostileDamage: world.hostileDamage, containersLost: world.containersLost,
+      linkSent: world.linkSent, linkLost: world.linkLost, linkFedMiners: this.linkFedMiners,
+      linkFedHaulers: this.linkFedHaulers, linkTaken: this.linkTaken,
+      reserveAvg: this.reserveTicks ? this.reserveSum / this.reserveTicks : -1,
+      dropped: world.energyDropped, haulerTiles: this.haulerTiles,
+      haulerDelivered: this.haulerDelivered, haulerTrips: this.haulerTrips, haulerCreepTicks: this.haulerCreepTicks,
+      minerPicks: { ...this.miner.picks },
     };
     for (const [id, opt] of this.hopts) {
       if (this.haulerMode === "learned" && !this.finished) this.hauler.update(opt.state, opt.action, opt.reward, 0, true, opt.gammaPow);
       this.hopts.delete(id);
     }
     if (this.haulerMode === "learned" && !this.finished) this.hauler.episodes++;
+    for (const [id, opt] of this.mopts) {
+      if (this.minerMode === "learned" && !this.finished) this.miner.update(opt.state, opt.action, opt.reward, 0, true, opt.gammaPow);
+      this.mopts.delete(id);
+    }
+    if (this.minerMode === "learned" && !this.finished) this.miner.episodes++;
     if (this.popt) {
       if (this.plannerLearns && !this.finished) this.planner.update(this.popt.state, this.popt.action, this.popt.reward, 0, true, this.popt.gammaPow);
       this.popt = null;
@@ -774,12 +872,16 @@ export class ExtractRun {
         : c.role === "upgrader" ? this.upgraderIntent(world, c)
         : this.transporterIntent(world, c));
     }
+    world.linkOrders = this.linkOrders(world);
+    const linkBefore = this.linkCounters(world);
     const bankFreeBefore = Math.max(0, bankCapacity(world) - bankEnergy(world));   // the real spawn is not bottomless
     const towerFracBefore = maintenance(world).towerFrac;
     stepWorld(world, intents);
     this.settleBuilderOptions(world);
     this.settleHaulerOptions(world, bankFreeBefore, towerFracBefore);
+    this.settleMinerOptions(world);
     this.settlePlanner(world);
+    this.settleLinkStats(world, linkBefore);
     this.upkeep += UPKEEP_PER_CREEP_TICK * world.creeps.length;
     this.creepTicks += world.creeps.length;
     if (world.tick % 5 === 0) {   // sampled: how often a creep is stuck on a road tile
@@ -788,6 +890,92 @@ export class ExtractRun {
       }
     }
     if (world.tick >= this.maxTicks || world.dead) this.endEpisode();
+  }
+
+  // ---- links: the firing rule, and what the creeps did with them ----
+  private links(world: World) { return world.room.structures.filter(s => s.type === "link"); }
+
+  // Travel cost from a link to the room's consumers (spawn, controller) --
+  // the "where is energy used" measure the firing rule compares.
+  private consumerCost(world: World, s: { x: number; y: number }): number {
+    const sp = spawnOf(world), ctrl = world.room.controller;
+    return Math.min(this.costFrom(world, fieldTo(world, sp.id, sp.x, sp.y), s.x, s.y),
+                    this.costFrom(world, fieldTo(world, "controller", ctrl.x, ctrl.y), s.x, s.y));
+  }
+
+  // The firing RULE (until the logistics policy replaces it): a link off
+  // cooldown holding at least linkSend energy sends to the link nearest the
+  // consumers that is clearly nearer than itself and has room. Never toward
+  // the source side, so energy cannot ping-pong between links.
+  private linkOrders(world: World): { from: string; to: string }[] {
+    const links = this.links(world);
+    if (links.length < 2) return [];
+    const thresh = Math.min(parseFloat(this.picks.get("linkSend") ?? "400"), 800);
+    const cost = new Map(links.map(l => [l.id, this.consumerCost(world, l)]));
+    const out: { from: string; to: string }[] = [];
+    for (const l of links) {
+      if ((world.linkCooldown.get(l.id) ?? 0) > 0) continue;
+      const e = world.structureEnergy.get(l.id);
+      if (!e || e.energy < Math.min(thresh, e.capacity)) continue;
+      let best: string | null = null, bestC = cost.get(l.id)! - LINK_SEND_MARGIN;
+      for (const t of links) {
+        if (t.id === l.id) continue;
+        const te = world.structureEnergy.get(t.id);
+        if (!te || te.energy >= te.capacity) continue;
+        const c = cost.get(t.id)!;
+        if (c < bestC) { bestC = c; best = t.id; }
+      }
+      if (best) out.push({ from: l.id, to: best });
+    }
+    return out;
+  }
+
+  private linkCounters(world: World) {
+    let miners = 0, haulers = 0, taken = 0;
+    for (const c of world.creeps) {
+      const fed = c.deliveredBy.link ?? 0;
+      if (c.role === "harvester") miners += fed; else haulers += fed;
+      taken += c.withdrewBy.link ?? 0;
+    }
+    return { miners, haulers, taken, ids: new Set(world.creeps.map(c => c.id)) };
+  }
+
+  private settleLinkStats(world: World, before: ReturnType<ExtractRun["linkCounters"]>): void {
+    let miners = 0, haulers = 0, taken = 0;
+    for (const c of world.creeps) {
+      if (!before.ids.has(c.id)) continue;   // spawned this tick
+      const fed = c.deliveredBy.link ?? 0;
+      if (c.role === "harvester") miners += fed; else haulers += fed;
+      taken += c.withdrewBy.link ?? 0;
+    }
+    // creeps that died this tick drop out of both sides; counters only grow
+    this.linkFedMiners += Math.max(0, miners - before.miners);
+    this.linkFedHaulers += Math.max(0, haulers - before.haulers);
+    this.linkTaken += Math.max(0, taken - before.taken);
+    const r = this.reserveFill(world);
+    if (r !== null) { this.reserveSum += r; this.reserveTicks++; }
+  }
+
+  // Fill of the room's stores (containers + links), null when it has none.
+  private reserveFill(world: World): number | null {
+    let e = 0, cap = 0;
+    for (const s of world.room.structures) {
+      if (s.type !== "container" && s.type !== "link") continue;
+      const st = world.structureEnergy.get(s.id);
+      if (st) { e += st.energy; cap += st.capacity; }
+    }
+    return cap > 0 ? e / cap : null;
+  }
+
+  // RESERVE gate for upgraders: stores at or under the reserve are closed to
+  // them, except to ONE upgrader (the oldest id) so the controller is always fed.
+  private reserveClosed(world: World, c: SimCreep): boolean {
+    const r = parseFloat(this.picks.get("reserve") ?? "0");
+    if (r <= 0) return false;
+    const fill = this.reserveFill(world);
+    if (fill === null || fill > r) return false;
+    const first = world.creeps.filter(o => o.role === "upgrader").map(o => o.id).sort()[0];
+    return c.id !== first;
   }
 
   // ---- the spawn RULE: refill the biggest quota deficit ----
@@ -810,8 +998,7 @@ export class ExtractRun {
     const budget = Math.min(bankCapacity(world), bankEnergy(world));
     // a miner headed for a source without a built container must CARRY,
     // or its harvest just decays on the ground
-    const needCarry = pick === "harvester" && world.room.sources.some(src =>
-      !world.room.structures.some(st => st.type === "container" && chebyshev(st.x, st.y, src.x, src.y) <= 1));
+    const needCarry = pick === "harvester";   // always (see setCarrylessMiners above)
     const body = this.evolver.proposeBody(pick, budget, this.finished, needCarry);
     if (bodyCostOf(body) <= budget) trySpawnCreep(world, body, pick);
   }
@@ -846,7 +1033,12 @@ export class ExtractRun {
     // walks its load home rather than dumping it to decay on the ground
     // (the early-game harvester). Carry-less miners can only drop; the body
     // evolver pays for that choice through the score.
-    if (!cont && c.storeCapacity > 0) {
+    // EMERGENCY (Dennis, 2026-11-01): with no hauler alive a parked miner walks
+    // its load to the spawn itself, so a colony whose haulers all died can
+    // still fund the next one
+    const noHaulers = !world.creeps.some(o => o.role === "transporter");
+    const away = cont && !(c.x === cont.x && c.y === cont.y) && chebyshev(c.x, c.y, src.x, src.y) > 1;   // walked off to deliver
+    if ((!cont || noHaulers || away) && c.storeCapacity > 0) {
       const m = this.mode(c);
       if (m === "dump") {
         const sink = this.deliveryTarget(world, c);
@@ -860,11 +1052,13 @@ export class ExtractRun {
     if (cont) {
       const onIt = c.x === cont.x && c.y === cont.y;
       const taken = world.creeps.some(o => o !== c && o.x === cont.x && o.y === cont.y);
-      if (onIt) return { type: "harvest", sourceId: src.id };
+      if (onIt) return this.minerMode === "learned" ? this.minerChoice(world, c, src, cont)
+        : this.deposit(world, c, { type: "harvest", sourceId: src.id }, cont, true);
       if (!taken) return moveToward(world, c, { id: `tile-${cont.x}-${cont.y}`, x: cont.x, y: cont.y });
     }
     if (chebyshev(c.x, c.y, src.x, src.y) <= 1) {
-      return st && st.energy > 0 ? { type: "harvest", sourceId: src.id } : { type: "idle" };
+      if (this.minerMode === "learned") return this.minerChoice(world, c, src, cont ?? null);
+      return st && st.energy > 0 ? this.deposit(world, c, { type: "harvest", sourceId: src.id }, cont ?? null, false) : { type: "idle" };
     }
     let spot = this.spots.get(c.id);
     const free = (t: { x: number; y: number }) => !world.creeps.some(o => o !== c && o.x === t.x && o.y === t.y);
@@ -877,6 +1071,181 @@ export class ExtractRun {
     return moveToward(world, c, { id: `tile-${spot.x}-${spot.y}`, x: spot.x, y: spot.y });
   }
 
+  // ---- the miner class: a learned choice of where the harvest goes ----
+  // (miner_policy.ts has the why; the bot's roles.js will mirror this)
+
+  // Effective travel cost from a store to the consumers: a link that can send
+  // passes its energy on, so its cost is the receiving link's.
+  private effectiveCost(world: World, s: { id: string; x: number; y: number; type: string }): number {
+    if (s.type === "link") {
+      const t = this.linkTarget(world, s);
+      if (t) return this.consumerCost(world, t);
+    }
+    return this.consumerCost(world, s);
+  }
+  // The link a link would send to now (nearer the consumers, with room), if any.
+  private linkTarget(world: World, l: { id: string; x: number; y: number }) {
+    const links = this.links(world);
+    let best: typeof links[number] | null = null, bestC = this.consumerCost(world, l) - LINK_SEND_MARGIN;
+    for (const t of links) {
+      if (t.id === l.id) continue;
+      const te = world.structureEnergy.get(t.id);
+      if (!te || te.energy >= te.capacity) continue;
+      const c2 = this.consumerCost(world, t);
+      if (c2 < bestC) { bestC = c2; best = t; }
+    }
+    return best;
+  }
+  private haulCost(cost: number): number {
+    return Math.min(1, TRAVEL_W * 2 * (Number.isFinite(cost) ? cost : 200) / HAUL_LOAD);
+  }
+
+  private minerView(world: World, c: SimCreep, cont: { id: string; x: number; y: number } | null) {
+    const link = this.links(world).find(l => chebyshev(l.x, l.y, c.x, c.y) <= 1) ?? null;
+    const near = cont && chebyshev(cont.x, cont.y, c.x, c.y) <= 1 ? cont : null;
+    const frac = (id: string) => { const e = world.structureEnergy.get(id); return e && e.capacity > 0 ? e.energy / e.capacity : 1; };
+    const cap = bankCapacity(world);
+    const f: MinerFeatures = {
+      linkAdj: link !== null,
+      linkFill: link ? fillBucket(frac(link.id)) : 2,
+      linkSends: link ? this.linkTarget(world, link) !== null : false,
+      contFill: near ? fillBucket(frac(near.id)) : 2,
+      storeFull: c.store + HARVEST_PER_TICK * c.body.work > c.storeCapacity,
+      baseFill: fillBucket(cap > 0 ? bankEnergy(world) / cap : 1),
+      haulers: world.creeps.some(o => o.role === "transporter"),
+    };
+    const valid = validMinerOptions({ link: link !== null, container: near !== null, carries: c.storeCapacity > 0, hasEnergy: c.store > 0 });
+    return { f, valid, link, near };
+  }
+
+  private minerChoice(world: World, c: SimCreep, src: { id: string; x: number; y: number },
+                      cont: { id: string; x: number; y: number } | null): CreepIntent {
+    let opt = this.mopts.get(c.id);
+    const view = this.minerView(world, c, cont);
+    if (opt && !view.valid.includes(opt.action)) { this.closeMinerOption(world, c, opt, cont); opt = undefined; }
+    if (!opt) {
+      const s = encodeMinerState(view.f);
+      const action = this.miner.choose(s, view.valid, this.finished ? 0 : this.miner.epsilon());
+      this.miner.notePick(action);
+      opt = { action, state: s, reward: 0, gammaPow: 1, ticks: 0, wasAway: false };
+      this.mopts.set(c.id, opt);
+    }
+    const harvest: CreepIntent & { type: "harvest" } = { type: "harvest", sourceId: src.id };
+    const srcE = world.sourceEnergy.get(src.id)?.energy ?? 0;
+    switch (opt.action) {
+      case M_TO_LINK:
+        return srcE > 0 ? { ...harvest, transferTo: view.link!.id } : (c.store > 0 ? { type: "transfer", structureId: view.link!.id } : { type: "idle" });
+      case M_TO_CONTAINER: {
+        const onIt = c.x === view.near!.x && c.y === view.near!.y;
+        if (srcE <= 0) return !onIt && c.store > 0 ? { type: "transfer", structureId: view.near!.id } : { type: "idle" };
+        return onIt ? harvest : { ...harvest, transferTo: view.near!.id };
+      }
+      case M_CARRY_HOME: {
+        this.modes.set(c.id, "dump");
+        opt.wasAway = true;
+        const sink = this.deliveryTarget(world, c);
+        if (!sink) return { type: "idle" };
+        if (chebyshev(c.x, c.y, sink.x, sink.y) <= 1) return { type: "transfer", structureId: sink.id };
+        return moveToward(world, c, sink);
+      }
+      default:
+        return { type: "idle" };   // wait
+    }
+  }
+
+  private closeMinerOption(world: World, c: SimCreep | null, opt: MOpt, cont: { id: string; x: number; y: number } | null, done = false): void {
+    if (this.minerMode === "learned" && !this.finished) {
+      const s2 = c && !done ? encodeMinerState(this.minerView(world, c, cont).f) : 0;
+      this.miner.update(opt.state, opt.action, opt.reward, s2, done || !c, opt.gammaPow);
+    }
+    if (c) this.mopts.delete(c.id);
+  }
+
+  // After the world stepped: each miner's deposits valued by where they landed
+  // (see miner_policy.ts REWARD), its drops charged, its walking and upkeep
+  // paid; options end on their tick budget, or once a carry_home delivery is
+  // done (the miner has emptied and is back in load mode).
+  private settleMinerOptions(world: World): void {
+    const alive = new Map(world.creeps.map(c => [c.id, c]));
+    const sp = spawnOf(world);
+    for (const c of world.creeps) {
+      if (c.role !== "harvester") continue;
+      const now: MCounters = { link: c.deliveredBy.link ?? 0, cont: c.deliveredBy.container ?? 0,
+                               base: (c.deliveredBy.spawn ?? 0) + (c.deliveredBy.extension ?? 0) + (c.deliveredBy.tower ?? 0),
+                               dropped: c.dropped ?? 0, x: c.x, y: c.y };
+      const last = this.mlast.get(c.id) ?? now;
+      this.mlast.set(c.id, now);
+      const opt = this.mopts.get(c.id);
+      if (!opt) continue;
+      const linkS = world.room.structures.find(s => s.type === "link" && chebyshev(s.x, s.y, c.x, c.y) <= 1);
+      const contS = world.room.structures.find(s => s.type === "container" && chebyshev(s.x, s.y, c.x, c.y) <= 1);
+      const here = { id: `tile-${c.x}-${c.y}`, x: c.x, y: c.y, type: "tile" };
+      let r = 0;
+      if (now.link > last.link && linkS) r += (now.link - last.link) * (1 - LINK_LOSS_RATIO - this.haulCost(this.effectiveCost(world, linkS)));
+      if (now.cont > last.cont && contS) r += (now.cont - last.cont) * (1 - this.haulCost(this.consumerCost(world, contS)));
+      if (now.base > last.base) r += now.base - last.base;
+      // a drop is charged exactly as the colony score charges it (DROP_W on top of
+      // the pile's value) -- the first version charged miners less than the colony,
+      // and they learned to dump on every full container (2026-11-01)
+      // (v2) and NO credit for the pile's value: piles decay (ceil(amount/1000) per
+      // tick) and cost hauler trips, and crediting them left a drop at ~-0.1 per
+      // energy -- learned miners dropped 14k/episode and lost 10% to the
+      // never-drop rule. A drop now simply costs DROP_W per energy.
+      if (now.dropped > last.dropped) r -= (now.dropped - last.dropped) * DROP_W;
+      if (now.x !== last.x || now.y !== last.y) r -= TRAVEL_W;
+      r -= c.bodyCost / 1500;
+      opt.reward += opt.gammaPow * r;
+      opt.gammaPow *= this.miner.q.gamma;
+      opt.ticks++;
+      const homeDone = opt.action === M_CARRY_HOME && c.store === 0;
+      if (opt.ticks >= MINER_OPTION_TICKS && opt.action !== M_CARRY_HOME || homeDone || opt.ticks >= 400) {
+        const src = this.sourceOf(world, c);
+        const cont = src ? world.room.structures.find(s => s.type === "container" && chebyshev(s.x, s.y, src.x, src.y) <= 1) ?? null : null;
+        this.closeMinerOption(world, c, opt, cont);
+      }
+    }
+    for (const [id, opt] of this.mopts) {
+      if (alive.has(id)) continue;
+      this.closeMinerOption(world, null, opt, null, true);
+      this.mopts.delete(id);
+    }
+    for (const id of this.mlast.keys()) if (!alive.has(id)) this.mlast.delete(id);
+    void sp;
+  }
+
+  // Where a mining creep puts its harvest -- NEVER on the ground (Dennis,
+  // 2026-11-01: "in no circumstance should a miner drop energy"):
+  //   1. a link beside it (minerLink knob: "link" first, "spill" once the
+  //      container is 3/4 full, "off" never)
+  //   2. a container beside it with room (the container UNDER a parked miner
+  //      takes the overflow by itself)
+  //   3. nothing with room and the harvest would not fit in its own store:
+  //      walk the load to the base instead of mining onto the floor
+  private deposit(world: World, c: SimCreep, intent: CreepIntent & { type: "harvest" },
+                  cont: { id: string; x: number; y: number } | null | undefined, onCont: boolean): CreepIntent {
+    if (c.storeCapacity === 0) return intent;
+    const room = (id: string) => { const e = world.structureEnergy.get(id); return e ? e.capacity - e.energy : 0; };
+    const noHaulers = !world.creeps.some(o => o.role === "transporter");
+    const arm = this.picks.get("minerLink") ?? "link";
+    // emergency (no hauler alive): nobody empties the base link -- keep the
+    // load; minerIntent's emergency branch walks it to the spawn
+    if (!noHaulers && arm !== "off") {
+      const link = this.links(world).find(l => chebyshev(l.x, l.y, c.x, c.y) <= 1 && room(l.id) > 0);
+      const spillWait = arm === "spill" && cont && (world.structureEnergy.get(cont.id)?.energy ?? 0) < SPILL_FILL * (world.structureEnergy.get(cont.id)?.capacity ?? 0);
+      if (link && !spillWait) return { ...intent, transferTo: link.id };
+    }
+    if (onCont && cont && room(cont.id) > 0) return intent;   // overflow lands in the container under it
+    if (!noHaulers && cont && !onCont && chebyshev(cont.x, cont.y, c.x, c.y) <= 1 && room(cont.id) > 0) return { ...intent, transferTo: cont.id };
+    const harvest = HARVEST_PER_TICK * c.body.work;
+    if (c.store + harvest <= c.storeCapacity) return intent;   // still fits in its own store
+    // nowhere to put it: carry it home rather than drop it
+    this.modes.set(c.id, "dump");
+    const sink = this.deliveryTarget(world, c);
+    if (!sink) return { type: "idle" };   // base full too: stop mining, never drop
+    if (chebyshev(c.x, c.y, sink.x, sink.y) <= 1) return { type: "transfer", structureId: sink.id };
+    return moveToward(world, c, sink);
+  }
+
   private mode(c: SimCreep): Mode {
     let m = this.modes.get(c.id);
     if (!m) { m = "load"; this.modes.set(c.id, m); }
@@ -885,7 +1254,7 @@ export class ExtractRun {
     return m;
   }
 
-  private pickupTarget(world: World, c: SimCreep): { kind: "pile" | "container"; t: Target; amount: number } | null {
+  private pickupTarget(world: World, c: SimCreep, closed = false): { kind: "pile" | "container"; t: Target; amount: number } | null {
     let best: { kind: "pile" | "container"; t: Target; amount: number } | null = null;
     let bestScore = 0;
     for (const d of world.dropped) {
@@ -894,7 +1263,8 @@ export class ExtractRun {
       if (score > bestScore) { bestScore = score; best = { kind: "pile", t: { id: d.id, x: d.x, y: d.y }, amount: d.amount }; }
     }
     for (const s of world.room.structures) {
-      if (s.type !== "container" && s.type !== "ruin") continue;
+      if (s.type !== "container" && s.type !== "ruin" && s.type !== "link") continue;
+      if (closed && s.type !== "ruin") continue;   // the reserve is not the upgraders' to spend
       const e = world.structureEnergy.get(s.id)?.energy ?? 0;
       if (e < MIN_PILE) continue;
       const score = e / (1 + chebyshev(s.x, s.y, c.x, c.y));
@@ -944,9 +1314,10 @@ export class ExtractRun {
 
   // load from containers/piles first; the spawn only when it is nearly full
   private loadIntent(world: World, c: SimCreep, fallback: () => CreepIntent): CreepIntent {
-    const p = this.pickupTarget(world, c);
+    const closed = c.role === "upgrader" && this.reserveClosed(world, c);
+    const p = this.pickupTarget(world, c, closed);
     const sp = spawnOf(world);
-    const spawnE = world.structureEnergy.get(sp.id)?.energy ?? 0;
+    const spawnE = closed ? 0 : world.structureEnergy.get(sp.id)?.energy ?? 0;   // nor the spawn's
     if (p && (p.amount >= 50 || spawnE < 250)) {
       if (chebyshev(c.x, c.y, p.t.x, p.t.y) <= 1) {
         return p.kind === "pile" ? { type: "pickup", pileId: p.t.id } : { type: "withdraw", structureId: p.t.id };
@@ -992,7 +1363,7 @@ export class ExtractRun {
     for (const d of world.dropped) if (d.amount >= STORE_MIN) out.push({ id: d.id, x: d.x, y: d.y });
     for (const s of world.room.structures) {
       const e = world.structureEnergy.get(s.id)?.energy ?? 0;
-      if ((s.type === "container" || s.type === "ruin") && e >= STORE_MIN) out.push({ id: s.id, x: s.x, y: s.y });
+      if ((s.type === "container" || s.type === "ruin" || s.type === "link") && e >= STORE_MIN) out.push({ id: s.id, x: s.x, y: s.y });
       if (s.type === "spawn" && e >= SPAWN_MIN) out.push({ id: s.id, x: s.x, y: s.y });
     }
     return out;
@@ -1172,7 +1543,7 @@ export class ExtractRun {
     const out: { t: Target; amount: number; kind: "pile" | "container" }[] = [];
     for (const d of world.dropped) if (d.amount >= STORE_MIN) out.push({ t: { id: d.id, x: d.x, y: d.y }, amount: d.amount, kind: "pile" });
     for (const s of world.room.structures) {
-      if (s.type !== "container" && s.type !== "ruin") continue;
+      if (s.type !== "container" && s.type !== "ruin" && s.type !== "link") continue;
       const e = world.structureEnergy.get(s.id)?.energy ?? 0;
       if (e >= STORE_MIN) out.push({ t: { id: s.id, x: s.x, y: s.y }, amount: e, kind: "container" });
     }
@@ -1180,7 +1551,7 @@ export class ExtractRun {
   }
 
   private haulerFeatures(world: World, c: SimCreep): { f: HaulerFeatures; ctx: HaulerContext;
-      nearest: Target | null; fullest: Target | null; buffer: Target | null; tower: Target | null } {
+      nearest: Target | null; fullest: Target | null; buffer: Target | null; tower: Target | null; link: Target | null; recv: Target | null } {
     const stores = this.haulerStores(world);
     let nearest: Target | null = null, bestScore = 0, fullest: Target | null = null, fullestAmt = 0, fullestCost = Infinity;
     for (const s of stores) {
@@ -1205,13 +1576,37 @@ export class ExtractRun {
       towerFill: levelBucket(m.towerFrac ?? 1, TOWER_EDGES),
       repairNeeded: m.worstHealth !== null && m.worstHealth < REPAIR_EDGE,
     };
+    // dump_link target: the nearest link with room that the load did not come from
+    // -- and only a link the firing rule would send ON (one with another link
+    // clearly nearer the consumers): dropping a load into the link nearest the
+    // consumers moves it nowhere
+    let link: Target | null = null, linkD = Infinity;
+    const links = this.links(world);
+    const lc = new Map(links.map(l => [l.id, links.length > 1 ? this.consumerCost(world, l) : 0]));
+    const minC = Math.min(...lc.values());
+    for (const l of links) {
+      const le = world.structureEnergy.get(l.id);
+      if (!le || le.energy >= le.capacity || c.loadedFrom === l.id) continue;
+      if (!(lc.get(l.id)! - LINK_SEND_MARGIN > minC)) continue;
+      const d = chebyshev(l.x, l.y, c.x, c.y);
+      if (d < linkD) { linkD = d; link = { id: l.id, x: l.x, y: l.y }; }
+    }
+    // the RECEIVING link: nearest the consumers (load_link empties it)
+    let recv: Target | null = null;
+    if (links.length > 1) {
+      const r = links.find(l => lc.get(l.id) === minC)!;
+      if ((world.structureEnergy.get(r.id)?.energy ?? 0) >= STORE_MIN) recv = { id: r.id, x: r.x, y: r.y };
+    }
+    f.linkReady = recv !== null;
     const ctx: HaulerContext = {
+      linkLoad: recv !== null,
       anyStore: stores.length > 0,
       baseFree: bank < cap,
       bufferFree: !!buf && !!bufSt && bufSt.energy < bufSt.capacity && c.loadedFrom !== buf.id,
       towerFree: m.towerFree,
+      linkFree: link !== null,
     };
-    return { f, ctx, nearest, fullest, buffer: buf, tower: m.lowestTower };
+    return { f, ctx, nearest, fullest, buffer: buf, tower: m.lowestTower, link, recv };
   }
 
   private transporterIntent(world: World, c: SimCreep): CreepIntent {
@@ -1219,19 +1614,20 @@ export class ExtractRun {
     if (c.storeCapacity === 0) return { type: "idle" };
     let opt = this.hopts.get(c.id);
     if (!opt) {
-      const { f, ctx, nearest, fullest, buffer, tower } = this.haulerFeatures(world, c);
+      const { f, ctx, nearest, fullest, buffer, tower, link, recv } = this.haulerFeatures(world, c);
       const s = encodeHaulerState(f);
       const valid = validHaulerOptions(f, ctx);
       const action = this.hauler.choose(s, valid, this.finished ? 0 : this.hauler.epsilon());
       this.hauler.notePick(action);
       const target = action === H_LOAD_NEAREST ? nearest : action === H_LOAD_FULLEST ? fullest
-        : action === H_DUMP_BUFFER ? buffer : action === H_DUMP_TOWER ? tower : null;
+        : action === H_DUMP_BUFFER ? buffer : action === H_DUMP_TOWER ? tower : action === H_DUMP_LINK ? link : action === H_LOAD_LINK ? recv : null;
       opt = { action, state: s, reward: 0, gammaPow: 1, ticks: 0, loaded: f.loaded, targetId: target?.id ?? null };
       this.hopts.set(c.id, opt);
     }
     switch (opt.action) {
       case H_LOAD_NEAREST:
-      case H_LOAD_FULLEST: {
+      case H_LOAD_FULLEST:
+      case H_LOAD_LINK: {
         const pile = world.dropped.find(d => d.id === opt!.targetId);
         const st = pile ? null : world.room.structures.find(s => s.id === opt!.targetId);
         const amount = pile ? pile.amount : st ? (world.structureEnergy.get(st.id)?.energy ?? 0) : 0;
@@ -1243,7 +1639,8 @@ export class ExtractRun {
       case H_WAIT:
         return { type: "idle" };
       case H_DUMP_BUFFER:
-      case H_DUMP_TOWER: {
+      case H_DUMP_TOWER:
+      case H_DUMP_LINK: {
         const buf = world.room.structures.find(s => s.id === opt!.targetId);
         const st = buf ? world.structureEnergy.get(buf.id) : undefined;
         if (!buf || !st || st.energy >= st.capacity) { this.closeHaulerOption(world, c, opt); return { type: "idle" }; }
@@ -1293,15 +1690,23 @@ export class ExtractRun {
     for (const c of world.creeps) {
       if (c.role !== "transporter") continue;
       const now: HCounters = { base: (c.deliveredBy.spawn ?? 0) + (c.deliveredBy.extension ?? 0), tower: c.deliveredBy.tower ?? 0,
-                               cont: c.deliveredBy.container ?? 0,
-                               fillDep: c.fillDeposit, wCont: c.withdrewBy.container ?? 0, fillW: c.fillWithdraw };
+                               cont: (c.deliveredBy.container ?? 0) + (c.deliveredBy.link ?? 0),
+                               fillDep: c.fillDeposit, wCont: (c.withdrewBy.container ?? 0) + (c.withdrewBy.link ?? 0), fillW: c.fillWithdraw,
+                               x: c.x, y: c.y };
       const last = this.hlast.get(c.id) ?? now;
+      const moved = last.x !== now.x || last.y !== now.y ? 1 : 0;
+      this.haulerTiles += moved;
+      this.haulerCreepTicks++;
+      this.haulerDelivered += (now.base - last.base) + (now.tower - last.tower) + (now.cont - last.cont);
+      const had = this.haulerHadLoad.get(c.id) ?? false;
+      if (had && c.store === 0 && (now.base + now.tower + now.cont) > (last.base + last.tower + last.cont)) this.haulerTrips++;   // emptied by delivering
+      this.haulerHadLoad.set(c.id, c.store > 0);
       const baseValue = Math.min(now.base - last.base, bankFreeBefore)                  // only what the base could take
         + (now.tower - last.tower) * (1 - (towerFracBefore ?? 0));                      // tower: amount x its deficit
       const bufferValue = (now.cont - last.cont) - (now.fillDep - last.fillDep);         // amount x (1 - fill before)
       const withdrawCost = (now.wCont - last.wCont) - (now.fillW - last.fillW);          // amount x (1 - fill after)
       this.hlast.set(c.id, now);
-      const v = baseValue + bufferValue - withdrawCost;
+      const v = baseValue + bufferValue - withdrawCost - TRAVEL_W * moved;
       value.set(c.id, v);
       this.haulerValue += v;
       this.haulerTicks++;
@@ -1470,6 +1875,9 @@ export class ExtractRun {
         `| planner${this.plannerLearns ? "(learning)" : ""} picks c${le ? le.plannerPicks.container : "-"}/e${le ? le.plannerPicks.extension : "-"}/x${le ? le.plannerPicks["road:swamp"] : "-"}/r${le ? le.plannerPicks.road : "-"}/T${le ? le.plannerPicks.tower : "-"}  ` +
         `| hauler(${this.haulerMode}) eff ${le ? le.haulerEff.toFixed(2) : "-"}/t buffer${le ? le.haulerPicks.dump_buffer : "-"}/base${le ? le.haulerPicks.dump_base : "-"}/tower${le ? le.haulerPicks.dump_tower : "-"} wait${le ? le.haulerPicks.wait : "-"} ` +
         `tower-fill ${le && le.towerFillAvg >= 0 ? Math.round(le.towerFillAvg * 100) + "%" : "-"} health ${le && le.healthAvg >= 0 ? Math.round(le.healthAvg * 100) + "%" : "-"}  ` +
+        `| links sent ${le ? le.linkSent : "-"} lost ${le ? le.linkLost : "-"} fed m${le ? le.linkFedMiners : "-"}/h${le ? le.linkFedHaulers : "-"} taken ${le ? le.linkTaken : "-"} ` +
+        `reserve ${le && le.reserveAvg >= 0 ? Math.round(le.reserveAvg * 100) + "%" : "-"} dropped ${le ? le.dropped : "-"} hauler-tiles ${le ? le.haulerTiles : "-"} ` +
+        `tiles/load ${le && le.haulerTrips ? (le.haulerTiles / le.haulerTrips).toFixed(1) : "-"} loads ${le ? le.haulerTrips : "-"}  ` +
         `|  best: ${this.knobs.summary()}`,
     };
   }
@@ -1481,7 +1889,8 @@ export class ExtractRun {
             `builder ${champ("builder")}  upgrader ${champ("upgrader")}`,
             this.builder.table(), this.builder.verdict(),
             this.planner.table(), this.planner.verdict(),
-            this.hauler.table(), this.hauler.verdict()].join("\n");
+            this.hauler.table(), this.hauler.verdict(),
+            this.miner.table(), this.miner.verdict()].join("\n");
   }
 
   save(): void {
@@ -1494,6 +1903,7 @@ export class ExtractRun {
     if (this.builderMode === "learned") this.builder.save();
     if (this.plannerLearns) this.planner.save();
     if (this.haulerMode === "learned") this.hauler.save();
+    if (this.minerMode === "learned") this.miner.save();
   }
   saveHarvesterPolicy(_out: string): void { this.save(); }
   savePolicies(..._outs: string[]): void { this.save(); }

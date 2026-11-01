@@ -64,6 +64,7 @@ export type SimCreep = {
   upgraded: number;      // lifetime energy this creep spent on the controller
   deliveredBy: Record<string, number>; // delivered split by structure type (tiered rewards)
   withdrewBy: Record<string, number>;  // withdrawn split by structure type (tiered penalties)
+  dropped?: number; // harvest this creep let fall on the ground (miner reward)
   // Need-weighted container accounting: amount x fill-fraction at transfer
   // time. Depositing into an EMPTY container is worth more than topping a
   // full one; these let the reward see the difference per creep.
@@ -75,7 +76,7 @@ export type SimCreep = {
 // The sim validates and resolves these; controllers never mutate world state.
 export type CreepIntent =
   | { type: "move"; dx: number; dy: number } // each in -1..1
-  | { type: "harvest"; sourceId: string }
+  | { type: "harvest"; sourceId: string; transferTo?: string } // transferTo: same-tick deposit (a link beside a parked miner)
   | { type: "transfer"; structureId: string }
   | { type: "withdraw"; structureId: string } // take energy OUT of a structure
   | { type: "pickup"; pileId: string } // scoop dropped energy, range 1

@@ -54,6 +54,7 @@ export function writeExtractParams(room?: string, buildOrderOverride?: string): 
   for (const [role, pool] of Object.entries(saved.bodies as Record<string, Elite[]>)) {
     bodies[role] = pool
       .filter(e => e.genome.work >= 0 && e.genome.carry >= 0 && e.genome.move >= 1)
+      .filter(e => role !== "harvester" || e.genome.carry >= 1)   // miners always carry (2026-11-01)
       .sort((a, b) => b.fitness - a.fitness)
       .map(e => ({ ...e.genome, cost: bodyCostOf(e.genome), fitness: Math.round(e.fitness * 1000) / 1000 }));
   }

@@ -46,9 +46,16 @@ import path from "node:path";
 import { QLearner } from "./qlearn.js";
 import { COST_EDGES, costBucket, STORE_MIN } from "./builder_policy.js";
 
-export const HAULER_OPTIONS = ["load_nearest", "load_fullest", "wait", "dump_base", "dump_buffer", "dump_tower"] as const;
+//   dump_link     (2026-11-01) the nearest LINK with room: a link teleports energy
+//                 to another link (the link rule in extract.ts decides when and
+//                 where), so a load dropped into the far-side link can be home
+//                 a few ticks later without the walk
+//   load_link     (2026-11-01) empty the RECEIVING link -- the one nearest the
+//                 consumers, where the source links' energy arrives -- Dennis's
+//                 design: miners fill the far link, haulers work the base side
+export const HAULER_OPTIONS = ["load_nearest", "load_fullest", "wait", "dump_base", "dump_buffer", "dump_tower", "dump_link", "load_link"] as const;
 export type HaulerOption = typeof HAULER_OPTIONS[number];
-export const H_LOAD_NEAREST = 0, H_LOAD_FULLEST = 1, H_WAIT = 2, H_DUMP_BASE = 3, H_DUMP_BUFFER = 4, H_DUMP_TOWER = 5;
+export const H_LOAD_NEAREST = 0, H_LOAD_FULLEST = 1, H_WAIT = 2, H_DUMP_BASE = 3, H_DUMP_BUFFER = 4, H_DUMP_TOWER = 5, H_DUMP_LINK = 6, H_LOAD_LINK = 7;
 export const HAULER_OPTION_CAP = 200;
 export const WAIT_TICKS = 50;              // a wait option lasts this long
 export const BASE_EDGES = [0.5, 0.9];      // bank fill: hungry / topping up / full
@@ -82,8 +89,9 @@ export type HaulerFeatures = {
   bigCarry: boolean;     // >= 3 CARRY
   towerFill: number;     // 0 low (<50%), 1 partial (<90%), 2 full or no tower
   repairNeeded: boolean; // some decaying structure is under REPAIR_EDGE of its hits
+  linkReady?: boolean;   // the receiving link holds a load (STORE_MIN+); absent = false
 };
-export const NUM_HAULER_STATES = 2 * 3 * 3 * 3 * (COST_EDGES.length + 1) * 2 * 3 * 2;   // 2592
+export const NUM_HAULER_STATES = 2 * 3 * 3 * 3 * (COST_EDGES.length + 1) * 2 * 3 * 2 * 2;   // 5184
 
 export function encodeHaulerState(f: HaulerFeatures): number {
   let s = f.loaded ? 1 : 0;
@@ -94,9 +102,11 @@ export function encodeHaulerState(f: HaulerFeatures): number {
   s = s * 2 + (f.bigCarry ? 1 : 0);
   s = s * 3 + f.towerFill;
   s = s * 2 + (f.repairNeeded ? 1 : 0);
+  s = s * 2 + (f.linkReady ? 1 : 0);
   return s;
 }
 export function decodeHaulerState(s: number): HaulerFeatures {
+  const linkReady = s % 2 === 1; s = Math.floor(s / 2);
   const repairNeeded = s % 2 === 1; s = Math.floor(s / 2);
   const towerFill = s % 3; s = Math.floor(s / 3);
   const bigCarry = s % 2 === 1; s = Math.floor(s / 2);
@@ -105,22 +115,23 @@ export function decodeHaulerState(s: number): HaulerFeatures {
   const fullestAmount = s % 3; s = Math.floor(s / 3);
   const bufferFill = s % 3; s = Math.floor(s / 3);
   const baseFill = s % 3; s = Math.floor(s / 3);
-  return { loaded: s === 1, baseFill, bufferFill, fullestAmount, fullestCost, bigCarry, towerFill, repairNeeded };
+  return { loaded: s === 1, baseFill, bufferFill, fullestAmount, fullestCost, bigCarry, towerFill, repairNeeded, linkReady };
 }
 const BASE_N = ["hungry", "topping", "full"], BUF_N = ["empty", "partial", "full/none"], AMT_N = ["nothing", "a load", "a haul"];
 const COST_N = ["near", "mid", "far", "remote"], TOWER_N = ["low", "partial", "full/none"];
 export function describeHauler(f: HaulerFeatures): string {
   return `${f.loaded ? "LOADED" : "empty "} base ${BASE_N[f.baseFill].padEnd(7)} buffer ${BUF_N[f.bufferFill].padEnd(9)} ` +
     `fullest ${AMT_N[f.fullestAmount].padEnd(7)} at ${COST_N[f.fullestCost].padEnd(6)} ${f.bigCarry ? "C3+" : "C<3"} ` +
-    `tower ${TOWER_N[f.towerFill].padEnd(9)} ${f.repairNeeded ? "REPAIR" : "sound "}`;
+    `tower ${TOWER_N[f.towerFill].padEnd(9)} ${f.repairNeeded ? "REPAIR" : "sound "} ${f.linkReady ? "LINK" : "link-"}`;
 }
 
 // Masking (physical no-ops unchoosable). `ctx` says what exists right now.
-export type HaulerContext = { anyStore: boolean; baseFree: boolean; bufferFree: boolean; towerFree: boolean };
+export type HaulerContext = { anyStore: boolean; baseFree: boolean; bufferFree: boolean; towerFree: boolean; linkFree?: boolean; linkLoad?: boolean };
 export function validHaulerOptions(f: HaulerFeatures, ctx: HaulerContext): number[] {
   if (!f.loaded) {
     const v: number[] = [];
     if (ctx.anyStore) v.push(H_LOAD_NEAREST, H_LOAD_FULLEST);
+    if (ctx.linkLoad) v.push(H_LOAD_LINK);
     v.push(H_WAIT);
     return v;
   }
@@ -128,6 +139,7 @@ export function validHaulerOptions(f: HaulerFeatures, ctx: HaulerContext): numbe
   if (ctx.baseFree) v.push(H_DUMP_BASE);
   if (ctx.bufferFree) v.push(H_DUMP_BUFFER);
   if (ctx.towerFree) v.push(H_DUMP_TOWER);
+  if (ctx.linkFree) v.push(H_DUMP_LINK);
   return v.length ? v : [H_DUMP_BASE];
 }
 
@@ -144,7 +156,7 @@ export class HaulerPolicy {
   episodes = 0;
   readonly file: string;
   readonly readonly: boolean;
-  picks: Record<HaulerOption, number> = { load_nearest: 0, load_fullest: 0, wait: 0, dump_base: 0, dump_buffer: 0, dump_tower: 0 };
+  picks: Record<HaulerOption, number> = { load_nearest: 0, load_fullest: 0, wait: 0, dump_base: 0, dump_buffer: 0, dump_tower: 0, dump_link: 0, load_link: 0 };
 
   constructor(file = path.resolve(process.cwd(), "policies/hauler_extract_q.json"), readonly = false) {
     this.file = file;
@@ -167,7 +179,7 @@ export class HaulerPolicy {
     this.q.update(s, a, reward, s2, done, gammaPow);
   }
 
-  resetPicks(): void { this.picks = { load_nearest: 0, load_fullest: 0, wait: 0, dump_base: 0, dump_buffer: 0, dump_tower: 0 }; }
+  resetPicks(): void { this.picks = { load_nearest: 0, load_fullest: 0, wait: 0, dump_base: 0, dump_buffer: 0, dump_tower: 0, dump_link: 0, load_link: 0 }; }
   notePick(a: number): void { this.picks[HAULER_OPTIONS[a]]++; }
 
   table(limit = 24): string {
@@ -177,7 +189,7 @@ export class HaulerPolicy {
     const lines = rows.slice(0, limit).map(({ s, n }) => {
       const f = decodeHaulerState(s);
       const vals = this.q.valuesFor(s);
-      const valid = f.loaded ? [H_DUMP_BASE, H_DUMP_BUFFER, H_DUMP_TOWER] : [H_LOAD_NEAREST, H_LOAD_FULLEST, H_WAIT];
+      const valid = f.loaded ? [H_DUMP_BASE, H_DUMP_BUFFER, H_DUMP_TOWER, H_DUMP_LINK] : [H_LOAD_NEAREST, H_LOAD_FULLEST, H_WAIT, H_LOAD_LINK];
       const best = valid.reduce((b, a) => vals[a] > vals[b] ? a : b);
       return `  ${describeHauler(f)}  -> ${HAULER_OPTIONS[best].padEnd(12)} q[${vals.map(v => v.toFixed(0).padStart(5)).join(",")}]  n${n}`;
     });
@@ -218,8 +230,9 @@ export class HaulerPolicy {
   load(): void {
     if (!fs.existsSync(this.file)) return;
     const saved = JSON.parse(fs.readFileSync(this.file, "utf8")) as HaulerSave;
-    if (saved.q.numStates !== NUM_HAULER_STATES || saved.q.numActions !== HAULER_OPTIONS.length) return;
-    this.q.q = Float64Array.from(saved.q.q);
+    if (saved.q.numStates !== NUM_HAULER_STATES) return;
+    if (saved.q.numActions === HAULER_OPTIONS.length) this.q.q = Float64Array.from(saved.q.q);
+    else return;   // a different option set: train fresh (the link-aware table of 2026-11-01 started from zero)
     this.visits = Uint32Array.from(saved.visits ?? []);
     if (this.visits.length !== NUM_HAULER_STATES) this.visits = new Uint32Array(NUM_HAULER_STATES);
     this.episodes = saved.episodes ?? 0;

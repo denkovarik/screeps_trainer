@@ -33,6 +33,7 @@ export const RCL_LIMITS: Record<string, number[]> = {
   container: [       5, 5,  5,  5,  5,  5,  5,  5],
   tower:     [       0, 0,  1,  1,  2,  2,  3,  6],
   storage:   [       0, 0,  0,  1,  1,  1,  1,  1],
+  link:      [       0, 0,  0,  0,  2,  3,  4,  6],
   constructedWall: [ 0, 99, 99, 99, 99, 99, 99, 99],
   rampart:   [       0, 99, 99, 99, 99, 99, 99, 99],
   road:      [    2500, 2500, 2500, 2500, 2500, 2500, 2500, 2500],
@@ -46,6 +47,7 @@ export const BUILD_COSTS: Record<string, number> = {
   container: 5000,
   tower: 5000,
   storage: 30_000,
+  link: 5000,
   // Real-Screeps economics: a wall SITE completes for 1 energy (born at
   // 1 hit) -- the real cost is the endless REPAIR budget afterwards.
   constructedWall: 1,
@@ -131,6 +133,8 @@ export type World = {
   energyDelivered: number;
   energyMined: number;   // lifetime harvest total (survives creep deaths)
   energyWasted: number;
+  energyDroppedBy: Record<string, number>;   // the same, by the dropping creep's role (diagnostics)
+  energyDropped: number;   // harvest that fell on the GROUND (no room in the creep, no container under it) -- it decays
   // Extraction accounting (2026-10-24). energyBanked: what the spawn-sink
   // absorbed above its capacity (the "consumer" that extraction mode
   // abstracts away). energySpentSpawning: lifetime creep purchases.
@@ -179,6 +183,14 @@ export type World = {
                  kind: "attack" | "repair" }[];
   // hit points for damageable/decaying structures (the repair-sink wall)
   structureHits: Map<string, { hits: number; hitsMax: number }>;
+  // LINKS (2026-11-01): ticks until each link can send again, this tick's
+  // send orders (set by the controller before stepWorld, consumed by it), and
+  // lifetime counters -- energy that left a link, energy the 3% loss ate.
+  linkCooldown: Map<string, number>;
+  linkOrders: { from: string; to: string }[];
+  linkEvents: { from: string; to: string; amount: number }[];
+  linkSent: number;
+  linkLost: number;
   spawning: { readyAt: number; body: BodySpec; cost: number; role: CreepRole } | null; // one job at a time
   creepSeq: number;                     // id counter for spawned creeps
   // Dropped energy on the ground (dying creeps' cargo); decays like the
@@ -435,6 +447,8 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     energyDelivered: 0,
     energyMined: 0,
     energyWasted: 0,
+    energyDropped: 0,
+    energyDroppedBy: {},
     energyBanked: 0,
     energySpentSpawning: 0,
     traffic: new Float32Array(W * H),
@@ -460,7 +474,12 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     containersLost: 0,
     dead: false,
     towerEvents: [],
-    structureHits: new Map()
+    structureHits: new Map(),
+    linkCooldown: new Map(),
+    linkOrders: [],
+    linkEvents: [],
+    linkSent: 0,
+    linkLost: 0
   };
   // Containers DECAY (CONTAINER_DECAY 5000 hits per 500 ticks in an owned
   // room, 250k hits max); the snapshot carries their current hits, so a
@@ -1072,6 +1091,22 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         const pos = world.room.sources.find(s => s.id === intent.sourceId);
         if (!src || !pos || src.blocked) break;
         if (chebyshev(creep.x, creep.y, pos.x, pos.y) > 1) break;
+        // the real game runs harvest and transfer in the same tick (separate
+        // action pipelines); the sim's one-intent-per-creep carries it as an
+        // optional rider: a parked miner mines AND fills the link beside it.
+        // Applied FIRST so the emptied store has room for this tick's harvest
+        if (intent.transferTo) {
+          const tst = world.structureEnergy.get(intent.transferTo);
+          const tpos = world.room.structures.find(s => s.id === intent.transferTo);
+          if (tst && tpos && chebyshev(creep.x, creep.y, tpos.x, tpos.y) <= 1) {
+            const amt = Math.min(creep.store, tst.capacity - tst.energy);
+            tst.energy += amt;
+            creep.store -= amt;
+            creep.delivered += amt;
+            creep.deliveredBy[tpos.type] = (creep.deliveredBy[tpos.type] ?? 0) + amt;
+            world.energyDelivered += amt;
+          }
+        }
         // Real rule: a creep mines 2/WORK regardless of cargo space; what it
         // can't hold DROPS on its own tile -- straight into a container
         // standing there, else onto the ground (static mining).
@@ -1090,8 +1125,12 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
             const into = Math.min(overflow, cst.capacity - cst.energy);
             cst.energy += into;
             overflow -= into;
+            creep.deliveredBy.container = (creep.deliveredBy.container ?? 0) + into;   // a miner's deposit (miner reward)
           }
           if (overflow > 0) {
+            world.energyDropped += overflow;
+            world.energyDroppedBy[creep.role] = (world.energyDroppedBy[creep.role] ?? 0) + overflow;
+            creep.dropped = (creep.dropped ?? 0) + overflow;
             const pile = world.dropped.find(d => d.x === creep.x && d.y === creep.y);
             if (pile) pile.amount += overflow;
             else world.dropped.push({ id: `drop-${++world.dropSeq}`, x: creep.x, y: creep.y, amount: overflow });
@@ -1144,7 +1183,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         const amount = sink ? creep.store : Math.min(creep.store, st.capacity - st.energy);
         // fill fraction BEFORE the deposit: the marginal value of energy in
         // a container falls as it fills (need-weighted rewards).
-        if (pos.type === "container" && st.capacity > 0) {
+        if ((pos.type === "container" || pos.type === "link") && st.capacity > 0) {
           creep.fillDeposit += amount * (st.energy / st.capacity);
         }
         st.energy += amount;
@@ -1167,7 +1206,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         st.energy -= amount;
         // fill fraction AFTER the withdrawal (the same marginal the deposit
         // side uses — a full deposit+withdraw cycle nets exactly zero).
-        if (pos.type === "container" && st.capacity > 0) {
+        if ((pos.type === "container" || pos.type === "link") && st.capacity > 0) {
           creep.fillWithdraw += amount * (st.energy / st.capacity);
         }
         creep.store += amount;
@@ -1206,6 +1245,8 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       }
     }
   }
+
+  resolveLinks(world);
 
   // ---- combat & tower behavior (the human's design) ----
   // Towers act first: ATTACK when hostiles exist (real damage-by-range),
@@ -1410,6 +1451,45 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   }
 
   return buildSnapshot(world);
+}
+
+// LINKS (the real StructureLink, docs.screeps.com/api/#StructureLink): a
+// link sends energy to ANY other link in the room -- no fixed sender or
+// receiver; who sends where is the controller's decision, issued as
+// world.linkOrders before stepWorld. Rules: the sender must be off cooldown
+// and hold energy; the amount is everything it holds, capped by the target's
+// free capacity; 3% of it is lost (LINK_LOSS_RATIO, rounded up); the sender
+// then cools down 1 tick per tile of straight-line distance (LINK_COOLDOWN).
+// A link on cooldown can still RECEIVE.
+export const LINK_CAPACITY = 800;
+export const LINK_LOSS_RATIO = 0.03;
+export function linkTransfer(world: World, fromId: string, toId: string): number {
+  if (fromId === toId) return 0;
+  const from = world.room.structures.find(s => s.id === fromId && s.type === "link");
+  const to = world.room.structures.find(s => s.id === toId && s.type === "link");
+  if (!from || !to) return 0;
+  if ((world.linkCooldown.get(fromId) ?? 0) > 0) return 0;
+  const fe = world.structureEnergy.get(fromId), te = world.structureEnergy.get(toId);
+  if (!fe || !te) return 0;
+  const amount = Math.min(fe.energy, te.capacity - te.energy);
+  if (amount <= 0) return 0;
+  const lost = Math.ceil(amount * LINK_LOSS_RATIO);
+  fe.energy -= amount;
+  te.energy += amount - lost;
+  world.linkCooldown.set(fromId, Math.max(Math.abs(from.x - to.x), Math.abs(from.y - to.y)));
+  world.linkSent += amount;
+  world.linkLost += lost;
+  world.linkEvents.push({ from: fromId, to: toId, amount });
+  return amount;
+}
+
+function resolveLinks(world: World): void {
+  world.linkEvents = [];
+  for (const [id, cd] of world.linkCooldown) {
+    if (cd <= 1) world.linkCooldown.delete(id); else world.linkCooldown.set(id, cd - 1);
+  }
+  for (const o of world.linkOrders) linkTransfer(world, o.from, o.to);
+  world.linkOrders = [];
 }
 
 export function buildSnapshot(world: World): SimSnapshot {

@@ -232,9 +232,9 @@ function spawnDecision(room, spawn) {
   if (countRole(room, pick) > 0 && room.energyAvailable < wait * room.energyCapacityAvailable) return;
   // a miner headed for a source without a built container must CARRY, or
   // its harvest just decays on the ground
-  var needCarry = pick === 'harvester' && room.find(FIND_SOURCES).some(function (src) {
-    return src.pos.findInRange(FIND_STRUCTURES, 1, { filter: { structureType: STRUCTURE_CONTAINER } }).length === 0;
-  });
+  // miners always carry (2026-11-01): a carry-less miner can only drop its
+  // harvest -- no link, no emergency refill of the spawn
+  var needCarry = pick === 'harvester';
   var body = bodyFor(pick, room.energyAvailable, needCarry);
   if (!body) return;
   var name = pick + '_' + Game.time;
