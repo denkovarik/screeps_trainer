@@ -277,6 +277,7 @@ var TOWER_RESERVE = (params.tower && params.tower.reserve) || 500;
 // Walls and ramparts are RAISED by the tower, no cap: once the decaying
 // structures are sound its spare energy goes to the wall/rampart with the
 // lowest hits, so they all rise evenly (the sim's tower rule, world.ts).
+var REPAIR_URGENT = 0.5;   // a decaying structure below this fraction of its hits outranks wall/rampart leveling
 function isDefense(s) { return s.structureType === STRUCTURE_WALL || s.structureType === STRUCTURE_RAMPART; }
 function defend(room) {
   var hostiles = room.find(FIND_HOSTILE_CREEPS);
@@ -291,9 +292,14 @@ function defend(room) {
     }
     if (e >= 10) {
       // target tiers: (1) a rampart about to decay away (born at 1 hit,
-      // -RAMPART_DECAY_AMOUNT every RAMPART_DECAY_TIME ticks), (2) the most
-      // damaged decaying structure (container/road/...), (3) the wall or
-      // rampart with the LOWEST hits -- even leveling
+      // -RAMPART_DECAY_AMOUNT every RAMPART_DECAY_TIME ticks), (2) a decaying
+      // structure (container/road/...) BELOW HALF its hits, the most damaged
+      // first, (3) the wall or rampart with the LOWEST ABSOLUTE hits -- even
+      // leveling, (4) any other damaged decaying structure.
+      // (2026-11-01, Dennis: ramparts sat at ~800 hits beside ~49k walls --
+      // with 66 roads always slightly worn, tier 2 used to take ANY damaged
+      // road, so the leveling tier almost never ran and the ramparts, which
+      // decay, were only ever rescued at 300 hits)
       var worst = null, worstFrac = 1, dying = null, lowestDefense = null;
       var damaged = room.find(FIND_STRUCTURES, { filter: function (s) {
         return s.hitsMax > 0 && s.hits !== undefined && s.hits < s.hitsMax;
@@ -309,7 +315,7 @@ function defend(room) {
         if (frac < worstFrac) { worstFrac = frac; worst = s; }
       }
       if (dying) worst = dying;
-      else if (!worst) worst = lowestDefense;
+      else if (!worst || (worstFrac >= REPAIR_URGENT && lowestDefense)) worst = lowestDefense || worst;
       // above the reserve only, except for the dying rampart
       if (worst && (e > TOWER_RESERVE || dying)) t.repair(worst);
     }

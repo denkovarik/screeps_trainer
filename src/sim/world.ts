@@ -1298,8 +1298,12 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         }
         if (!worst || frac < worst.frac) worst = { id: hid, hp, frac };
       }
+      // (2026-11-01) a decaying structure only outranks wall/rampart leveling
+      // below REPAIR_URGENT of its hits -- otherwise always-worn roads starve
+      // the leveling tier and decaying ramparts fall far behind the walls
+      // (main.js defend mirrors)
       if (dying) worst = dying;
-      else if (!worst) worst = lowestDefense;
+      else if (!worst || (worst.frac >= REPAIR_URGENT && lowestDefense)) worst = lowestDefense ?? worst;
       if (worst) {
         const ws = world.room.structures.find(s2 => s2.id === worst!.id);
         if (ws && (se.energy > TOWER_RESERVE || dying)) {
@@ -1461,6 +1465,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
 // free capacity; 3% of it is lost (LINK_LOSS_RATIO, rounded up); the sender
 // then cools down 1 tick per tile of straight-line distance (LINK_COOLDOWN).
 // A link on cooldown can still RECEIVE.
+export const REPAIR_URGENT = 0.5;   // tower tiers: decaying structures below this fraction outrank wall/rampart leveling
 export const LINK_CAPACITY = 800;
 export const LINK_LOSS_RATIO = 0.03;
 export function linkTransfer(world: World, fromId: string, toId: string): number {
