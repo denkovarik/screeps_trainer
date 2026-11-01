@@ -103,24 +103,104 @@ function construct(room, spawn, plan) {
     }
   }
   // roads: the next batch once the previous one is built and income exists
-  if (plan.roadBatches.length > 0 &&
-      room.find(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: STRUCTURE_ROAD } }).length === 0 &&
-      countRole(room, 'harvester') >= 2) {
+  var roadSites = room.find(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: STRUCTURE_ROAD } }).length;
+  if (plan.roadBatches.length > 0 && roadSites === 0 && countRole(room, 'harvester') >= 2) {
     var batch = plan.roadBatches.shift();
     for (var b = 0; b < batch.length; b++) site(room, batch[b], STRUCTURE_ROAD);
   }
+  // heat-map roads: once the planned network is laid, pave where loaded
+  // creeps actually walk (mirrors ExtractRun.maybeHeatRoads)
+  if (plan.roadBatches.length === 0 && roadSites === 0) heatRoads(room, plan);
+}
+
+// ------------------------------------------------------- heat-map roads
+// Memory.extract[room].heat: loaded steps per tile (a creep that moved this
+// tick while dragging WORK or a non-empty CARRY -- the sim's traffic rule).
+// Decayed by half every HEAT_PERIOD ticks, so the counter is a rate over
+// roughly the last 2 x HEAT_PERIOD ticks. Learned arm params.heatRoads is
+// the payback horizon in ticks (0 = off): pave the top tiles whose saving
+// (ground fatigue - 1 per step) x rate x payback covers the price.
+var HEAT_PERIOD = (params.heat && params.heat.period) || 2000;
+var HEAT_BATCH = 8;
+function recordHeat(room, plan) {
+  if (!plan.heat) { plan.heat = {}; plan.heatTicks = 0; }
+  for (var n in Game.creeps) {
+    var c = Game.creeps[n], m = c.memory;
+    if (c.room.name !== room.name || c.spawning) continue;
+    var moved = m._hx !== undefined && (m._hx !== c.pos.x || m._hy !== c.pos.y);
+    m._hx = c.pos.x; m._hy = c.pos.y;
+    if (!moved) continue;
+    var load = 0;
+    for (var i = 0; i < c.body.length; i++) {
+      if (c.body[i].type === WORK) load++;
+      else if (c.body[i].type === CARRY && c.store.getUsedCapacity() > 0) load++;
+    }
+    if (load === 0) continue;
+    var t = c.pos.y * 50 + c.pos.x;
+    plan.heat[t] = (plan.heat[t] || 0) + 1;
+  }
+  plan.heatTicks = Math.min(2 * HEAT_PERIOD, (plan.heatTicks || 0) + 1);
+  if (Game.time % HEAT_PERIOD === 0) {
+    for (var k in plan.heat) { plan.heat[k] *= 0.5; if (plan.heat[k] < 0.5) delete plan.heat[k]; }
+  }
+}
+function heatRoads(room, plan) {
+  var payback = params.heatRoads || 0;
+  if (payback <= 0 || !plan.heat || Game.time % HEAT_PERIOD !== 0 || (plan.heatTicks || 0) < HEAT_PERIOD) return;
+  var terrain = room.getTerrain(), cands = [];
+  for (var k in plan.heat) {
+    var t = parseInt(k, 10), x = t % 50, y = (t - x) / 50;
+    var ter = terrain.get(x, y);
+    if (ter === TERRAIN_MASK_WALL) continue;
+    if (room.lookForAt(LOOK_STRUCTURES, x, y).length > 0 || room.lookForAt(LOOK_CONSTRUCTION_SITES, x, y).length > 0) continue;
+    var ground = ter === TERRAIN_MASK_SWAMP ? 10 : 2;
+    var rate = plan.heat[k] / plan.heatTicks;
+    var saving = (ground - 1) * rate;
+    var price = ter === TERRAIN_MASK_SWAMP ? 1500 : 300;
+    if (saving * payback >= price) cands.push({ t: t, saving: saving });
+  }
+  cands.sort(function (a, b) { return b.saving - a.saving; });
+  var placed = 0;
+  for (var i = 0; i < cands.length && placed < HEAT_BATCH; i++) {
+    if (site(room, cands[i].t, STRUCTURE_ROAD)) { plan.roadTiles.push(cands[i].t); placed++; }
+  }
+  if (placed) console.log('[extract] heat-map roads: ' + placed + ' sites (payback ' + payback + ')');
 }
 
 // ------------------------------------------------------- the spawn rule
+function costOf(g) { return g.work * 100 + g.carry * 50 + g.move * 50; }
+
+// No pool body fits the budget (the pools were bred at a 550 budget; a
+// fresh room caps at 300): SHRINK the fittest genome part by part until it
+// fits, keeping one of every part type it had (and CARRY when required).
+// Found 2026-10-25: without this the bot fell to the 200-cost survival body
+// while the sim fielded W2M1 miners at 250 -- half the mining, and the main
+// reason the live room looked nothing like training.
+function shrinkToBudget(g, budget, needCarry) {
+  var b = { work: g.work, carry: g.carry, move: g.move };
+  if (needCarry && b.carry === 0) b.carry = 1;
+  var minW = g.work > 0 ? 1 : 0, minC = (g.carry > 0 || needCarry) ? 1 : 0;
+  while (costOf(b) > budget) {
+    if (b.work > minW && b.work * 100 >= b.carry * 50 && b.work >= b.move) b.work--;
+    else if (b.carry > minC && b.carry >= b.move) b.carry--;
+    else if (b.move > 1) b.move--;
+    else if (b.work > minW) b.work--;
+    else if (b.carry > minC) b.carry--;
+    else return null;
+  }
+  return b;
+}
+
 function bodyFor(role, budget, needCarry) {
   var pool = params.bodies[role] || [];
   var pick = null;
   for (var i = 0; i < pool.length; i++) {
     if (pool[i].cost <= budget && (!needCarry || pool[i].carry > 0)) { pick = pool[i]; break; }   // pools are sorted by fitness
   }
+  if (!pick && pool.length > 0) pick = shrinkToBudget(pool[0], budget, needCarry);
   if (!pick) {
     var s = SURVIVAL[role];
-    if (s.work * 100 + s.carry * 50 + s.move * 50 > budget) return null;
+    if (costOf(s) > budget) return null;
     pick = s;
   }
   var body = [];
@@ -145,6 +225,11 @@ function spawnDecision(room, spawn) {
     if (role === 'harvester' && have === 0) break;   // no miners = nothing else matters
   }
   if (!pick) return;
+  // the learned spawn wait: a class that still has members waits for the
+  // bank to reach params.spawnWait of its capacity (bigger bodies); a class
+  // with none spawns now with whatever is affordable
+  var wait = params.spawnWait || 0;
+  if (countRole(room, pick) > 0 && room.energyAvailable < wait * room.energyCapacityAvailable) return;
   // a miner headed for a source without a built container must CARRY, or
   // its harvest just decays on the ground
   var needCarry = pick === 'harvester' && room.find(FIND_SOURCES).some(function (src) {
@@ -155,6 +240,91 @@ function spawnDecision(room, spawn) {
   var name = pick + '_' + Game.time;
   var rc = spawn.spawnCreep(body, name, { memory: { role: pick } });
   if (rc === OK) console.log('[extract] spawn ' + name + ' ' + body.length + ' parts');
+}
+
+// -------------------------------------------------------- role visuals
+// A letter above every creep in the game client (RoomVisual: owner-only,
+// ~0.01 CPU per label): M miner, H hauler, U upgrader, B builder -- the
+// builder's tag also says what it is doing (src = harvesting for a build,
+// sto = fetching from a store). Memory.extract.visuals = false turns it off.
+var ROLE_TAG = { harvester: ['M', '#ffd700'], transporter: ['H', '#7fd4ff'],
+                 upgrader: ['U', '#8cff8c'], builder: ['B', '#ff9f5a'] };
+function drawRoleTags() {
+  if (Memory.extract.visuals === false) return;
+  var visuals = {};
+  for (var cn in Game.creeps) {
+    var c = Game.creeps[cn];
+    if (c.spawning) continue;
+    var tag = ROLE_TAG[c.memory.role || 'harvester'] || ['?', '#ffffff'];
+    var label = tag[0];
+    if (c.memory.role === 'builder' && c.memory.opt) {
+      label += c.memory.opt.a === 1 ? ' src' : c.memory.opt.a === 0 ? ' sto' : ' bld';
+    }
+    var v = visuals[c.room.name] || (visuals[c.room.name] = new RoomVisual(c.room.name));
+    v.text(label, c.pos.x, c.pos.y - 0.6, { color: tag[1], font: 0.45, stroke: '#000000', strokeWidth: 0.06, opacity: 0.9 });
+  }
+}
+
+// ------------------------------------------------------------- defense
+// Mirrors the sim's tower rule (world.ts): ATTACK the nearest hostile while
+// any is in the room; otherwise REPAIR the most damaged structure (lowest
+// hits fraction -- a decaying container long before a scuffed road), but
+// never below params.tower.reserve energy, so maintenance can't bankrupt
+// defense. A tower cannot build; only WORK creeps do. Without an energized
+// tower, an armed hostile triggers SAFE MODE -- a towerless room's only
+// defense (one activation per RCL, 20k ticks).
+var TOWER_RESERVE = (params.tower && params.tower.reserve) || 500;
+// Walls and ramparts are RAISED by the tower, no cap: once the decaying
+// structures are sound its spare energy goes to the wall/rampart with the
+// lowest hits, so they all rise evenly (the sim's tower rule, world.ts).
+function isDefense(s) { return s.structureType === STRUCTURE_WALL || s.structureType === STRUCTURE_RAMPART; }
+function defend(room) {
+  var hostiles = room.find(FIND_HOSTILE_CREEPS);
+  var towers = room.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } });
+  var armed = false;
+  for (var i = 0; i < towers.length; i++) {
+    var t = towers[i], e = t.store.getUsedCapacity(RESOURCE_ENERGY);
+    if (hostiles.length > 0 && e >= 10) {
+      armed = true;
+      t.attack(t.pos.findClosestByRange(hostiles));
+      continue;
+    }
+    if (e >= 10) {
+      // target tiers: (1) a rampart about to decay away (born at 1 hit,
+      // -RAMPART_DECAY_AMOUNT every RAMPART_DECAY_TIME ticks), (2) the most
+      // damaged decaying structure (container/road/...), (3) the wall or
+      // rampart with the LOWEST hits -- even leveling
+      var worst = null, worstFrac = 1, dying = null, lowestDefense = null;
+      var damaged = room.find(FIND_STRUCTURES, { filter: function (s) {
+        return s.hitsMax > 0 && s.hits !== undefined && s.hits < s.hitsMax;
+      } });
+      for (var k = 0; k < damaged.length; k++) {
+        var s = damaged[k];
+        if (isDefense(s)) {
+          if (s.structureType === STRUCTURE_RAMPART && s.hits <= RAMPART_DECAY_AMOUNT && (!dying || s.hits < dying.hits)) dying = s;
+          if (!lowestDefense || s.hits < lowestDefense.hits) lowestDefense = s;
+          continue;
+        }
+        var frac = s.hits / s.hitsMax;
+        if (frac < worstFrac) { worstFrac = frac; worst = s; }
+      }
+      if (dying) worst = dying;
+      else if (!worst) worst = lowestDefense;
+      // above the reserve only, except for the dying rampart
+      if (worst && (e > TOWER_RESERVE || dying)) t.repair(worst);
+    }
+  }
+  if (hostiles.length > 0 && !armed) {
+    var dangerous = hostiles.some(function (h) {
+      return h.getActiveBodyparts(ATTACK) + h.getActiveBodyparts(RANGED_ATTACK) + h.getActiveBodyparts(WORK) > 0;
+    });
+    var c = room.controller;
+    if (dangerous && c && c.my && c.safeModeAvailable > 0 && !c.safeMode && !c.safeModeCooldown) {
+      if (c.activateSafeMode() === OK) {
+        console.log('[extract] ' + room.name + ' SAFE MODE: ' + hostiles.length + ' hostiles and no armed tower');
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- loop
@@ -171,6 +341,8 @@ module.exports.loop = function () {
     try {
       var plan = Memory.extract[rn];
       if (!plan || plan.replan || plan.spawnId !== spawn.id) plan = Memory.extract[rn] = planFor(room, spawn);
+      recordHeat(room, plan);
+      defend(room);
       if (Game.time % SPAWN_PERIOD === 0) {
         construct(room, spawn, plan);
         spawnDecision(room, spawn);
@@ -181,7 +353,11 @@ module.exports.loop = function () {
           ' M' + countRole(room, 'harvester') + ' H' + countRole(room, 'transporter') +
           ' U' + countRole(room, 'upgrader') + ' B' + countRole(room, 'builder') +
           ' sites ' + room.find(FIND_MY_CONSTRUCTION_SITES).length +
-          ' road batches left ' + plan.roadBatches.length + ' cpu ' + Game.cpu.getUsed().toFixed(1));
+          ' road batches left ' + plan.roadBatches.length + ' order ' + params.buildOrder +
+          ' builder picks ' + JSON.stringify(Memory.extract.builderPicks || {}) +
+          ' planner picks ' + JSON.stringify(Memory.extract.plannerPicks || {}) +
+          ' class ' + (plan.planOpt ? plan.planOpt.cls : '-') +
+          ' cpu ' + Game.cpu.getUsed().toFixed(1));
       }
     } catch (err) {
       console.log('[extract] layout/spawn error in ' + rn + ': ' + (err && err.stack || err));
@@ -199,4 +375,5 @@ module.exports.loop = function () {
       console.log('[extract] creep error ' + cn + ': ' + (err2 && err2.stack || err2));
     }
   }
+  try { drawRoleTags(); } catch (err3) { console.log('[extract] visuals error: ' + (err3 && err3.stack || err3)); }
 };

@@ -50,6 +50,23 @@ function valid(role: CreepRole, g: Genome): boolean {
   return g.work >= 1;
 }
 
+// Shrink a genome part by part until it costs <= budget, keeping one of every
+// part type it had (and CARRY when required). Mirrors bot_extract/main.js.
+export function shrinkToBudget(g: Genome, budget: number, requireCarry = false): Genome | null {
+  const b = { work: g.work, carry: g.carry, move: g.move };
+  if (requireCarry && b.carry === 0) b.carry = 1;
+  const minW = g.work > 0 ? 1 : 0, minC = (g.carry > 0 || requireCarry) ? 1 : 0;
+  while (bodyCostOf(b) > budget) {
+    if (b.work > minW && b.work * 100 >= b.carry * 50 && b.work >= b.move) b.work--;
+    else if (b.carry > minC && b.carry >= b.move) b.carry--;
+    else if (b.move > 1) b.move--;
+    else if (b.work > minW) b.work--;
+    else if (b.carry > minC) b.carry--;
+    else return null;
+  }
+  return b;
+}
+
 export class BodyEvolver {
   pools: Record<string, Elite[]> = {};
   private alive = new Map<string, { role: CreepRole; genome: Genome; born: number; last: SimCreep }>();
@@ -129,6 +146,14 @@ export class BodyEvolver {
     const ok = (g: Genome) => bodyCostOf(g) <= budget && (!requireCarry || g.carry > 0);
     const pool = (this.pools[role] ?? []).filter(e => ok(e.genome));
     if (greedy && pool.length > 0) return { ...pool[0].genome };
+    // greedy with nothing affordable (pools bred at 550, room capped at 300):
+    // shrink the champion to the budget, exactly as the bot's bodyFor does
+    // (2026-10-25) -- random fallbacks are for training, not for playback
+    if (greedy) {
+      const champ = this.pools[role]?.[0]?.genome;
+      const shrunk = champ ? shrinkToBudget(champ, budget, requireCarry) : null;
+      if (shrunk) return shrunk;
+    }
     if (pool.length === 0 || Math.random() < FRESH_RATE) return this.random(role, budget, requireCarry);
     const parent = pool[Math.floor(Math.random() * pool.length)].genome;
     const child = Math.random() < MUTATE_RATE ? this.mutate(role, parent, budget) : { ...parent };

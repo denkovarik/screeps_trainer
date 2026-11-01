@@ -34,6 +34,7 @@ export const RCL_LIMITS: Record<string, number[]> = {
   tower:     [       0, 0,  1,  1,  2,  2,  3,  6],
   storage:   [       0, 0,  0,  1,  1,  1,  1,  1],
   constructedWall: [ 0, 99, 99, 99, 99, 99, 99, 99],
+  rampart:   [       0, 99, 99, 99, 99, 99, 99, 99],
   road:      [    2500, 2500, 2500, 2500, 2500, 2500, 2500, 2500],
 };
 
@@ -48,6 +49,7 @@ export const BUILD_COSTS: Record<string, number> = {
   // Real-Screeps economics: a wall SITE completes for 1 energy (born at
   // 1 hit) -- the real cost is the endless REPAIR budget afterwards.
   constructedWall: 1,
+  rampart: 1,         // same: 1 energy to build, born at 1 hit, then DECAYS (300/100 ticks)
   road: 300,          // plain; swamp is 1500 -- see siteCost()
 };
 
@@ -160,10 +162,16 @@ export type World = {
                           stage: number; type?: string }[];
   // Invader combat (tower-placement training pressure): hostiles walk in
   // from the room edge like the real game's invaders.
-  hostiles: { id: string; x: number; y: number; hits: number }[];
+  hostiles: { id: string; x: number; y: number; hits: number; ttl?: number }[];
   hostileDamage: number;   // wealth destroyed by invaders (creeps, spawn drain)
   invadersKilled: number;
   nextInvaderAt: number | null;
+  // "harvest" invader mode (the real game's rule): a raid lands once the
+  // room has mined invaderGoal energy since the last one
+  invaderMinedAt: number;
+  invaderGoal: number;
+  raids: number;
+  containersLost: number;  // containers that decayed to 0 hits (nobody repaired them)
   dead: boolean;      // colony extinct and unrecoverable -- episode should end
   // What each tower DID this tick (attack/repair + target) -- drives the
   // viewer's swivel/beam animation; rebuilt every tick.
@@ -446,10 +454,28 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     hostileDamage: 0,
     invadersKilled: 0,
     nextInvaderAt: null,
+    invaderMinedAt: 0,
+    invaderGoal: rollInvaderGoal(),
+    raids: 0,
+    containersLost: 0,
     dead: false,
     towerEvents: [],
     structureHits: new Map()
   };
+  // Containers DECAY (CONTAINER_DECAY 5000 hits per 500 ticks in an owned
+  // room, 250k hits max); the snapshot carries their current hits, so a
+  // half-dead live container is half-dead here too. Towers repair them.
+  for (const st of room.structures) {
+    if (st.type === "container") {
+      world.structureHits.set(st.id, { hits: st.hits > 0 ? Math.min(st.hits, CONTAINER_HITS) : CONTAINER_HITS, hitsMax: CONTAINER_HITS });
+    }
+    // the player's walls/ramparts (hits known); the room-edge novice-zone
+    // walls export without hits and are obstacles only
+    if ((st.type === "constructedWall" || st.type === "rampart") && st.hits > 0) {
+      const max = defenseHitsMax(st.type, world.controllerLevel);
+      world.structureHits.set(st.id, { hits: Math.min(st.hits, max), hitsMax: max });
+    }
+  }
 
   // Construction sites the USER placed on the real server ride in with the
   // live snapshot — the only way sites ever exist in training.
@@ -513,6 +539,46 @@ export const TOWER_STAGE = 6;
 export const TOWER_RESERVE = 500;      // energy kept for shooting, never repaired away
 export let invadersEnabled = false;
 export function setInvadersEnabled(v: boolean): void { invadersEnabled = v; }
+// Invader cadence. "horde": the placement-training pressure above (waves
+// every few hundred ticks after a 5000-tick grace). "harvest": the REAL
+// game's rule -- a raid of 1-3 invaders (1500-tick lifetime) lands each time
+// the room has mined ~100k energy since the last raid (INVADERS_ENERGY_GOAL),
+// so a 7-energy/tick room sees one roughly every 14k ticks. Extraction
+// training uses "harvest": it prices a tower at what it really saves.
+export type InvaderMode = "horde" | "harvest";
+export let invaderMode: InvaderMode = "horde";
+export function setInvaderMode(m: InvaderMode): void { invaderMode = m; }
+export const INVADERS_ENERGY_GOAL = 100_000;
+export const INVADER_HITS = 1000;
+export const INVADER_LIFETIME = 1500;
+export function rollInvaderGoal(): number { return Math.round(INVADERS_ENERGY_GOAL * (0.75 + Math.random() * 0.75)); }
+// Container decay (the real rule); off by default so the older training
+// modes keep their numbers, on in extraction mode.
+export const CONTAINER_HITS = 250_000;
+// Walls and ramparts: built for 1 energy at 1 hit, then RAISED by repair --
+// the real caps (300M for walls, RCL-scaled for ramparts), so there is no
+// artificial "full". The tower levels them EVENLY: after the decaying
+// structures are sound, its spare energy goes to the wall/rampart with the
+// LOWEST hits (Dennis 2026-10-26: "the tower constantly repairs them,
+// cycling through all of them so they are all even"). Ramparts decay.
+export const WALL_HITS_MAX = 300_000_000;
+export const RAMPART_HITS_MAX = [0, 0, 300_000, 1_000_000, 3_000_000, 10_000_000, 30_000_000, 100_000_000, 300_000_000];
+export function defenseHitsMax(type: string, rcl: number): number {
+  return type === "rampart" ? RAMPART_HITS_MAX[Math.max(2, Math.min(8, rcl))] : WALL_HITS_MAX;
+}
+export const DEFENSE_TYPES = new Set(["constructedWall", "rampart"]);
+export const RAMPART_DECAY = 300;
+export const RAMPART_DECAY_TIME = 100;
+export const CONTAINER_DECAY = 5000;
+export const CONTAINER_DECAY_TIME = 500;
+export let containerDecayEnabled = false;
+export function setContainerDecay(v: boolean): void { containerDecayEnabled = v; }
+// Tower repair/attack power by range (the real curves): full within 5 tiles,
+// linear fall-off to a quarter at 20+.
+export const TOWER_REPAIR_POWER = 800;
+export function towerFalloff(power: number, range: number): number {
+  return range <= 5 ? power : range >= 20 ? power / 4 : power - (power * 0.75) * (range - 5) / 15;
+}
 export let towerTarget = 0;
 export function setTowerTarget(n: number): void { towerTarget = Math.max(0, Math.min(1, n)); }
 export let repairSinkEnabled = false;
@@ -1054,11 +1120,15 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
             energy: 0,
             capacity: defaultEnergyCapacity(site.type),
           });
-          if (site.type === "constructedWall") {
+          if (site.type === "constructedWall" || site.type === "rampart") {
             // born at 1 hit like the real game: building it is trivial,
-            // KEEPING it standing is the tower's perpetual energy sink
+            // RAISING it is the tower's job (the placement-training sink
+            // keeps its 50k cap)
             world.structureHits.set(`built-${site.id}`,
-                                    { hits: 1, hitsMax: 50000 });
+                                    { hits: 1, hitsMax: repairSinkEnabled ? 50000 : defenseHitsMax(site.type, world.controllerLevel) });
+          }
+          if (site.type === "container") {
+            world.structureHits.set(`built-${site.id}`, { hits: CONTAINER_HITS, hitsMax: CONTAINER_HITS });
           }
           world.builtValue += site.cost;
           world.constructionSites = world.constructionSites.filter(st => st.id !== site.id);
@@ -1162,17 +1232,40 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         world.hostiles = world.hostiles.filter(h => h !== target);
         world.invadersKilled++;
       }
-    } else if (se.energy > TOWER_RESERVE) {
+    } else if (se.energy >= 10) {
+      // repair the MOST damaged structure (lowest hits fraction), real
+      // range curve: 800 hits per 10 energy within 5 tiles, 200 at 20+ --
+      // only above the RESERVE, except for a rampart about to decay away
+      // (born at 1 hit, -300 every 100 ticks: without this exception it
+      // lives or dies on whether a hauler tops the tower in its first 100
+      // ticks; the bot's defend() mirrors it)
+      // target tiers: (1) a rampart about to decay away, (2) the most
+      // damaged DECAYING structure (containers here; roads too in the bot),
+      // (3) the wall/rampart with the LOWEST hits -- even leveling, no cap
+      let worst: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
+      let dying: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
+      let lowestDefense: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
       for (const [hid, hp] of world.structureHits) {
-        if (hp.hits < hp.hitsMax) {
+        if (hp.hits >= hp.hitsMax) continue;
+        const frac = hp.hits / hp.hitsMax;
+        const s2 = world.room.structures.find(st => st.id === hid);
+        if (!s2) continue;
+        if (DEFENSE_TYPES.has(s2.type)) {
+          if (s2.type === "rampart" && hp.hits <= RAMPART_DECAY && (!dying || hp.hits < dying.hp.hits)) dying = { id: hid, hp, frac };
+          if (!lowestDefense || hp.hits < lowestDefense.hp.hits) lowestDefense = { id: hid, hp, frac };
+          continue;
+        }
+        if (!worst || frac < worst.frac) worst = { id: hid, hp, frac };
+      }
+      if (dying) worst = dying;
+      else if (!worst) worst = lowestDefense;
+      if (worst) {
+        const ws = world.room.structures.find(s2 => s2.id === worst!.id);
+        if (ws && (se.energy > TOWER_RESERVE || dying)) {
+          const range = Math.max(Math.abs(ws.x - st.x), Math.abs(ws.y - st.y));
           se.energy -= 10;
-          hp.hits = Math.min(hp.hitsMax, hp.hits + 500);
-          const ws = world.room.structures.find(s2 => s2.id === hid);
-          if (ws) {
-            world.towerEvents.push({ id: st.id, x: st.x, y: st.y,
-                                     tx: ws.x, ty: ws.y, kind: "repair" });
-          }
-          break;
+          worst.hp.hits = Math.min(worst.hp.hitsMax, worst.hp.hits + towerFalloff(TOWER_REPAIR_POWER, range));
+          world.towerEvents.push({ id: st.id, x: st.x, y: st.y, tx: ws.x, ty: ws.y, kind: "repair" });
         }
       }
     }
@@ -1194,6 +1287,37 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
     }
   }
 
+  // containers decay (5000 hits per 500 ticks); one that reaches 0 is gone
+  // and spills its energy on the floor -- the loss a tower's repair prevents
+  if (containerDecayEnabled && world.tick % CONTAINER_DECAY_TIME === 0) {
+    for (const st of [...world.room.structures]) {
+      if (st.type !== "container") continue;
+      const hp = world.structureHits.get(st.id);
+      if (!hp) continue;
+      hp.hits -= CONTAINER_DECAY;
+      if (hp.hits > 0) continue;
+      const se = world.structureEnergy.get(st.id);
+      if (se && se.energy > 0) world.dropped.push({ id: `drop-${++world.dropSeq}`, x: st.x, y: st.y, amount: se.energy });
+      world.structureEnergy.delete(st.id);
+      world.structureHits.delete(st.id);
+      world.room.structures = world.room.structures.filter(s2 => s2 !== st);
+      world.containersLost++;
+    }
+  }
+
+  // ramparts decay (300 hits per 100 ticks, the real rule); one at 0 is gone
+  if (containerDecayEnabled && world.tick % RAMPART_DECAY_TIME === 0) {
+    for (const st of [...world.room.structures]) {
+      if (st.type !== "rampart") continue;
+      const hp = world.structureHits.get(st.id);
+      if (!hp) continue;
+      hp.hits -= RAMPART_DECAY;
+      if (hp.hits > 0) continue;
+      world.structureHits.delete(st.id);
+      world.room.structures = world.room.structures.filter(s2 => s2 !== st);
+    }
+  }
+
   // the repair sink decays steadily -- constant maintenance demand
   if (repairSinkEnabled) {
     for (const hp of world.structureHits.values()) {
@@ -1207,7 +1331,27 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
     // then waves land for the back half of the 10k-tick episode --
     // growing 2 -> 4 invaders, arriving even while old ones live.
     const INVADER_GRACE = 5000;
-    if (world.nextInvaderAt === null) {
+    if (invaderMode === "harvest") {
+      if (world.energyMined - world.invaderMinedAt >= world.invaderGoal) {
+        world.invaderMinedAt = world.energyMined;
+        world.invaderGoal = rollInvaderGoal();
+        world.raids++;
+        const raidSize = 1 + Math.floor(Math.random() * 3);
+        for (let n = 0; n < raidSize; n++) {
+          for (let tries = 0; tries < 100; tries++) {
+            const side = Math.floor(Math.random() * 4);
+            const x = side === 0 ? 1 : side === 1 ? 48 : 1 + Math.floor(Math.random() * 47);
+            const y = side === 2 ? 1 : side === 3 ? 48 : 1 + Math.floor(Math.random() * 47);
+            if (world.nav[idx(x, y)] !== 1) {
+              world.hostiles.push({ id: `inv-${world.tick}-${n}`, x, y, hits: INVADER_HITS, ttl: INVADER_LIFETIME });
+              break;
+            }
+          }
+        }
+      }
+      for (const h of world.hostiles) if (h.ttl !== undefined) h.ttl--;
+      world.hostiles = world.hostiles.filter(h => h.ttl === undefined || h.ttl > 0);
+    } else if (world.nextInvaderAt === null) {
       world.nextInvaderAt = INVADER_GRACE + Math.floor(Math.random() * 400);
     } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 8) {
       const waveSize = Math.min(4,
@@ -1277,10 +1421,12 @@ export function buildSnapshot(world: World): SimSnapshot {
     towerActions: world.towerEvents.map(e => ({ ...e })),
     structures: world.room.structures.map(st => {
       const se = world.structureEnergy.get(st.id);
+      const hp = world.structureHits.get(st.id);
       return {
         id: st.id,
         energy: se?.energy ?? 0,
-        energyCapacity: se?.capacity ?? 0
+        energyCapacity: se?.capacity ?? 0,
+        ...(hp ? { hits: hp.hits, hitsMax: hp.hitsMax } : {})
       };
     }),
     sources: world.room.sources.map(src => {

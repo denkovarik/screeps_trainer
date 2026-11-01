@@ -26,3 +26,8 @@ rooms/*.live.json
 bot/.last_deployed/
 bot/*.ingame
 bot/bodies.js
+
+# Training/eval run logs and pre-retrain live snapshot backups
+logs/
+logs_*.log
+rooms/*.live.*.json

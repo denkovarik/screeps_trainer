@@ -218,6 +218,14 @@
       <div><b>y:</b> <span id="tileY">-</span></div>
       <div><b>terrain:</b> <span id="tileTerrain">-</span></div>
     </div>
+    <div id="legend" style="margin-top:10px; font-size:11px; line-height:1.5; opacity:0.9;">
+      <h3>Legend</h3>
+      <div><span style="display:inline-block;width:12px;height:12px;background:#6b6f7a;border:1px solid #a3a8b5;vertical-align:middle;"></span> built wall (grey masonry)</div>
+      <div><span style="display:inline-block;width:12px;height:12px;background:#27ae60;border:1px solid #d5f5e3;vertical-align:middle;"></span> built rampart (bright green; shield fills vs the strongest wall/rampart)</div>
+      <div><span style="display:inline-block;width:12px;height:12px;border:1px dashed #3498db;vertical-align:middle;"></span> construction site (any type): hollow dashed blue box + X; arc = funding</div>
+      <div><span style="display:inline-block;width:12px;height:12px;background:#000;vertical-align:middle;"></span> terrain rock / hatched = game's novice-zone wall</div>
+      <div>bar under a tile = hits vs full (containers) / vs the strongest wall (walls, ramparts)</div>
+    </div>
 
     <!-- Hidden by default; client.ts will show/hide this on click -->    
     <div id="structureSection" style="display:none; margin-top:12px;">

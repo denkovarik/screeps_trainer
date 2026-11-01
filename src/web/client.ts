@@ -99,13 +99,13 @@ let selected: TilePos | null = null;
 const structuresByPos = new Map<string, RoomStructure[]>();
 
 // Lookup: structureId -> { energy, cap } (from simulation snapshot)
-const structureEnergyById = new Map<string, { energy: number; cap: number }>();
+const structureEnergyById = new Map<string, { energy: number; cap: number; hits?: number; hitsMax?: number }>();
 
 function rebuildStructureEnergyIndex() {
   structureEnergyById.clear();
   if (!snapshot) return;
   for (const s of snapshot.structures) {
-    structureEnergyById.set(s.id, { energy: s.energy, cap: s.energyCapacity });
+    structureEnergyById.set(s.id, { energy: s.energy, cap: s.energyCapacity, hits: s.hits, hitsMax: s.hitsMax });
   }
 }
 
@@ -222,11 +222,16 @@ function clearStructurePanel() {
 function showStructurePanel(st: RoomStructure) {
   structureSectionEl.style.display = "block";
 
-  structureTypeEl.textContent = st.type;
+  const live = structureEnergyById.get(st.id);
+  const novice = st.type === "constructedWall" && live?.hits === undefined;
+  structureTypeEl.textContent = novice ? "constructedWall (novice-zone wall, not yours)" : st.type;
   structurePosEl.textContent = `(${st.x}, ${st.y})`;
 
-  // hits is guaranteed by your RoomExport type, but keep it safe anyway:
-  structureHitsEl.textContent = st.hits !== undefined ? String(st.hits) : "-";
+  // live hits from the sim when it tracks them (containers, your walls and
+  // ramparts: shown against the hits the colony maintains them at)
+  structureHitsEl.textContent = live?.hits !== undefined
+    ? `${live.hits.toLocaleString()} (max ${live.hitsMax?.toLocaleString()})`
+    : st.hits !== undefined && st.hits > 0 ? String(st.hits) : "-";
 
   // placeholder for now
   structureDecayEl.textContent = "-";
@@ -797,16 +802,124 @@ function drawRoad(px: number, py: number) {
   ctx.stroke();
 }
 
-function drawRampart(px: number, py: number) {
+// A built RAMPART: a solid bright-green slab (well above the swamp's dim
+// green) with a pale border and a dark SHIELD glyph in the middle; the
+// shield fills from the bottom with the rampart's hits against the
+// maintained target, so a fresh 1-hit rampart shows an empty shield.
+function drawRampart(px: number, py: number, hits?: number, hitsMax?: number) {
+  const frac = hits !== undefined && hitsMax ? Math.max(0, Math.min(1, hits / hitsMax)) : 1;
   const cx = px + tile / 2;
-  const cy = py + tile / 2;
-
   ctx.save();
-  ctx.shadowColor = "#2ecc71";
-  ctx.shadowBlur = tile * 0.25;
+  ctx.fillStyle = "#27ae60";
+  ctx.fillRect(px, py, tile, tile);
+  ctx.strokeStyle = "#d5f5e3";
+  ctx.lineWidth = Math.max(1, tile * 0.07);
+  ctx.strokeRect(px + 1, py + 1, tile - 2, tile - 2);
+  // shield outline
+  const top = py + tile * 0.18, bot = py + tile * 0.86, w = tile * 0.3;
+  const shield = () => {
+    ctx.beginPath();
+    ctx.moveTo(cx - w, top);
+    ctx.lineTo(cx + w, top);
+    ctx.lineTo(cx + w, py + tile * 0.52);
+    ctx.quadraticCurveTo(cx + w, bot - tile * 0.1, cx, bot);
+    ctx.quadraticCurveTo(cx - w, bot - tile * 0.1, cx - w, py + tile * 0.52);
+    ctx.closePath();
+  };
+  shield();
+  ctx.fillStyle = "rgba(10, 50, 30, 0.55)";
+  ctx.fill();
+  // shield fill from the bottom = hits fraction
+  ctx.save();
+  shield();
+  ctx.clip();
+  ctx.fillStyle = "#eafff1";
+  ctx.fillRect(px, bot - (bot - top) * frac, tile, (bot - top) * frac);
+  ctx.restore();
+  shield();
+  ctx.strokeStyle = "#0b3d22";
+  ctx.lineWidth = Math.max(1, tile * 0.06);
+  ctx.stroke();
+  ctx.restore();
+}
 
-  drawCircle(cx, cy, tile * 0.42, undefined, "#2ecc71", 2);
+// A built WALL (the player's, not terrain): grey masonry -- a lighter slab
+// with a bevelled edge and a brick seam, so it never reads as the terrain's
+// flat black. Hits bar = hits / maintained target.
+function drawBuiltWall(px: number, py: number, hits?: number, hitsMax?: number) {
+  const frac = hits !== undefined && hitsMax ? Math.max(0, Math.min(1, hits / hitsMax)) : 1;
+  ctx.save();
+  ctx.fillStyle = "#6b6f7a";
+  ctx.fillRect(px, py, tile, tile);
+  ctx.strokeStyle = "#a3a8b5";
+  ctx.lineWidth = Math.max(1, tile * 0.06);
+  ctx.strokeRect(px + 1, py + 1, tile - 2, tile - 2);
+  // brick seams
+  ctx.strokeStyle = "rgba(20, 22, 28, 0.7)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(px, py + tile / 2); ctx.lineTo(px + tile, py + tile / 2);
+  ctx.moveTo(px + tile / 2, py); ctx.lineTo(px + tile / 2, py + tile / 2);
+  ctx.moveTo(px + tile / 4, py + tile / 2); ctx.lineTo(px + tile / 4, py + tile);
+  ctx.moveTo(px + 3 * tile / 4, py + tile / 2); ctx.lineTo(px + 3 * tile / 4, py + tile);
+  ctx.stroke();
+  drawHitsBar(px, py, frac);
+  ctx.restore();
+}
 
+// The game's own novice-zone wall (exported without hits; it expires on its
+// own): terrain-black with a faint diagonal hatch so it is tellable from
+// natural rock on a close look, and never mistaken for a built wall.
+function drawNoviceWall(px: number, py: number) {
+  ctx.save();
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(px, py, tile, tile);
+  ctx.strokeStyle = "rgba(120, 120, 130, 0.35)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(px, py + tile); ctx.lineTo(px + tile, py);
+  ctx.moveTo(px, py + tile / 2); ctx.lineTo(px + tile / 2, py);
+  ctx.moveTo(px + tile / 2, py + tile); ctx.lineTo(px + tile, py + tile / 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Thin bar along the tile's bottom edge: how close the structure is to the
+// hits the colony maintains it at (green full, red when nearly gone).
+function drawHitsBar(px: number, py: number, frac: number) {
+  if (frac >= 0.999) return;
+  const h = Math.max(2, tile * 0.12);
+  ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+  ctx.fillRect(px + 2, py + tile - h - 2, tile - 4, h);
+  ctx.fillStyle = frac < 0.3 ? "#e74c3c" : frac < 0.7 ? "#f1c40f" : "#2ecc71";
+  ctx.fillRect(px + 2, py + tile - h - 2, (tile - 4) * frac, h);
+}
+
+// The one construction-site symbol (every structure type): hollow dashed
+// blue box, blue X, and -- when the site costs more than a touch -- a blue
+// arc sweeping clockwise from 12 o'clock as it is funded. No fill ever, so
+// a site can never be mistaken for the built structure.
+function drawSiteSymbol(px: number, py: number, ratio: number, showProgress: boolean) {
+  const cx = px + tile / 2, cy = py + tile / 2;
+  ctx.save();
+  ctx.setLineDash([Math.max(2, tile * 0.18), Math.max(2, tile * 0.12)]);
+  ctx.strokeStyle = "#3498db";
+  ctx.lineWidth = Math.max(1.5, tile * 0.08);
+  ctx.strokeRect(px + 2, py + 2, tile - 4, tile - 4);
+  ctx.setLineDash([]);
+  ctx.strokeStyle = "rgba(52, 152, 219, 0.9)";
+  ctx.lineWidth = Math.max(1, tile * 0.07);
+  ctx.beginPath();
+  ctx.moveTo(px + tile * 0.28, py + tile * 0.28); ctx.lineTo(px + tile * 0.72, py + tile * 0.72);
+  ctx.moveTo(px + tile * 0.72, py + tile * 0.28); ctx.lineTo(px + tile * 0.28, py + tile * 0.72);
+  ctx.stroke();
+  if (showProgress && ratio > 0) {
+    ctx.strokeStyle = "#5dade2";
+    ctx.lineWidth = Math.max(1.5, tile * 0.1);
+    ctx.beginPath();
+    ctx.arc(cx, cy, tile * 0.3, -Math.PI / 2, -Math.PI / 2 + ratio * Math.PI * 2);
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
@@ -1047,62 +1160,13 @@ function draw() {
     ctx.fill();
   }
 
-  // active construction sites: a translucent "ghost" of each structure
-  // being built, wrapped in a blue progress ring that sweeps as it's funded
+  // construction sites: ONE generic symbol for every type -- a hollow
+  // dashed construction-blue box with a blue X (nothing stands here yet),
+  // plus a blue progress arc for sites that take more than a touch to fund.
+  // A built structure is always a solid, filled thing; a site never is.
   for (const s of snapshot?.sites ?? []) {
-    const px = s.x * tile, py = s.y * tile;
-    const cx = px + tile / 2, cy = py + tile / 2;
     const ratio = s.cost > 0 ? Math.min(1, s.progress / s.cost) : 0;
-
-    ctx.save();
-
-    // a road site is a faint cross and a thin ring -- NOT a structure ghost
-    // (a planned network of 25-46 road sites drawn as extension ghosts read
-    // as "containers in weird places", 2026-10-24)
-    if (s.type === "road") {
-      ctx.globalAlpha = 0.35;
-      drawRoad(px, py);
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = ratio > 0 ? "rgba(52, 152, 219, 0.8)" : "rgba(255, 255, 255, 0.18)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(cx, cy, tile * 0.3, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(ratio, 0.999 * (ratio === 0 ? 1 : ratio)));
-      ctx.stroke();
-      ctx.restore();
-      continue;
-    }
-
-    // ghost of the finished structure
-    ctx.globalAlpha = 0.25;
-    switch (s.type) {
-      case "extension": drawExtension(px, py, 0, 50); break;
-      case "container": drawContainer(px, py, 0, 2000); break;
-      case "tower": drawTower(px, py, 0, 1000); break;
-      case "storage": drawStorage(px, py, 0, 100000); break;
-      default: drawExtension(px, py, 0, 50); break;
-    }
-    ctx.globalAlpha = 1;
-
-    // progress ring sweeping clockwise from 12 o'clock — CONSTRUCTION BLUE,
-    // deliberately distinct from energy yellow so a nearly-done site never
-    // reads as a full structure
-    const r = tile * 0.42;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
-    ctx.lineWidth = Math.max(1.5, tile * 0.1);
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.stroke();
-    if (ratio > 0) {
-      ctx.shadowColor = "#3498db";
-      ctx.shadowBlur = tile * 0.3;
-      ctx.strokeStyle = "#3498db";
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + ratio * Math.PI * 2);
-      ctx.stroke();
-      ctx.shadowBlur = 0;
-    }
-
-    ctx.restore();
+    drawSiteSymbol(s.x * tile, s.y * tile, ratio, s.cost > 1);
   }
 
   // sources: outline shows full size, filled circle shrinks as the source
@@ -1208,6 +1272,15 @@ function draw() {
     ctx.restore();
   }
 
+  // walls/ramparts are drawn against the room's STRONGEST one (they are
+  // leveled evenly by the tower; their real maximum is in the millions)
+  let defenseMax = 1;
+  for (const st of room.structures) {
+    if (st.type !== "constructedWall" && st.type !== "rampart") continue;
+    const h = structureEnergyById.get(st.id)?.hits;
+    if (h !== undefined && h > defenseMax) defenseMax = h;
+  }
+
   // structures (use server-provided structure energy from snapshot)
   for (const st of room.structures) {
     const px = st.x * tile;
@@ -1285,12 +1358,14 @@ function draw() {
         break;
 
       case "constructedWall":
-        ctx.fillStyle = "#111";
-        ctx.fillRect(px, py, tile, tile);
+        // the game's novice-zone walls export without hits -- not the
+        // player's; they read as terrain with a faint hatch
+        if (se?.hits === undefined) drawNoviceWall(px, py);
+        else drawBuiltWall(px, py, se.hits, defenseMax);
         break;
 
       case "rampart":
-        drawRampart(px, py);
+        drawRampart(px, py, se?.hits, defenseMax);
         break;
 
       case "link":

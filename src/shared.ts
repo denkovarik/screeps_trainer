@@ -87,6 +87,10 @@ export type SimStructureState = {
   id: string;
   energy: number;
   energyCapacity: number;
+  // hit points for the structures the sim tracks (containers, the player's
+  // walls and ramparts); absent for everything else
+  hits?: number;
+  hitsMax?: number;
 };
 
 export type SimSourceState = {
