@@ -1084,6 +1084,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   }
 
   // Work phase: everything that isn't movement.
+  for (const creep of world.creeps) creep.xfer = [];
   for (const creep of world.creeps) {
     const intent = intents.get(creep.id);
     if (!intent || intent.type === "idle" || intent.type === "move") continue;
@@ -1198,6 +1199,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         creep.delivered += amount;
         creep.deliveredBy[pos.type] = (creep.deliveredBy[pos.type] ?? 0) + amount;
         world.energyDelivered += amount;
+        if (amount > 0) creep.xfer?.push({ id: pos.id, amount, dir: 1 });
         break;
       }
       case "withdraw": {
@@ -1214,6 +1216,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         }
         creep.store += amount;
         creep.withdrewBy[pos.type] = (creep.withdrewBy[pos.type] ?? 0) + amount;
+        if (amount > 0) creep.xfer?.push({ id: pos.id, amount, dir: -1 });
         creep.loadedFrom = intent.structureId; // never re-deposit here
         break;
       }

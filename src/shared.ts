@@ -65,6 +65,7 @@ export type SimCreep = {
   deliveredBy: Record<string, number>; // delivered split by structure type (tiered rewards)
   withdrewBy: Record<string, number>;  // withdrawn split by structure type (tiered penalties)
   dropped?: number; // harvest this creep let fall on the ground (miner reward)
+  xfer?: { id: string; amount: number; dir: 1 | -1 }[]; // this tick's transfers (+1) / withdrawals (-1), per structure (hauler reward)
   // Need-weighted container accounting: amount x fill-fraction at transfer
   // time. Depositing into an EMPTY container is worth more than topping a
   // full one; these let the reward see the difference per creep.

@@ -305,6 +305,7 @@ export const RESERVE_ARMS = ["0.25", "0", "0.1", "0.5"] as const;
 export const DROP_W = parseFloat(process.env.EXTRACT_DROP_W ?? "1");
 export const TRAVEL_W = parseFloat(process.env.EXTRACT_TRAVEL_W ?? "0.5");
 export const SPILL_FILL = 0.75;
+export const STORE_DISCOUNT = 0.8;   // stored energy is worth this fraction of delivered energy (hauler reward v3)
 export const UPGRADER_CAP = parseInt(process.env.EXTRACT_UPGRADER_CAP ?? "2", 10);   // hard cap for now (Dennis, 2026-11-01)      // minerLink "spill": container fill before the link gets energy
 export const LINK_SEND_MARGIN = 5;   // a link only sends to one at least this much closer (travel cost) to the consumers
 
@@ -444,7 +445,8 @@ export class ExtractRun {
   readonly minerMode: MinerMode;
   private mopts = new Map<string, MOpt>();
   private mlast = new Map<string, MCounters>();
-  private wastedSeen = new Map<string, number>();   // per source: sourceWasted already charged
+  private wastedSeen = new Map<string, number>();
+  private cargoValue = new Map<string, number>();   // per hauler: what its cargo was worth where it took it   // per source: sourceWasted already charged
 
   constructor(roomPath: string, episodes = 300, maxTicks = 10000,
               opts: { resume?: boolean; epsilon?: number; builder?: BuilderPolicy; planner?: BuildPlanner; hauler?: HaulerPolicy; miner?: MinerPolicy } = {}) {
@@ -574,6 +576,7 @@ export class ExtractRun {
     this.mopts.clear();
     this.mlast.clear();
     this.wastedSeen.clear();
+    this.cargoValue.clear();
     this.miner.resetPicks();
     if (this.readonly) { try { this.miner.load(); } catch { /* mid-write */ } }
     this.startWealth = wealth(world);
@@ -1108,6 +1111,13 @@ export class ExtractRun {
       if (c2 < bestC) { bestC = c2; best = t; }
     }
     return best;
+  }
+  // What a unit of energy sitting in a container/link is worth to the hauler
+  // reward: STORE_DISCOUNT x (1 - hauling still needed); a sending link passes
+  // its energy on (minus the 3% loss).
+  private storeValue(world: World, st: { id: string; x: number; y: number; type: string }): number {
+    const loss = st.type === "link" && this.linkTarget(world, st) ? LINK_LOSS_RATIO : 0;
+    return STORE_DISCOUNT * Math.max(0, 1 - loss - this.haulCost(this.effectiveCost(world, st)));
   }
   private haulCost(cost: number): number {
     return Math.min(1, TRAVEL_W * 2 * (Number.isFinite(cost) ? cost : 200) / HAUL_LOAD);
@@ -1727,12 +1737,42 @@ export class ExtractRun {
       const had = this.haulerHadLoad.get(c.id) ?? false;
       if (had && c.store === 0 && (now.base + now.tower + now.cont) > (last.base + last.tower + last.cont)) this.haulerTrips++;   // emptied by delivering
       this.haulerHadLoad.set(c.id, c.store > 0);
-      const baseValue = Math.min(now.base - last.base, bankFreeBefore)                  // only what the base could take
-        + (now.tower - last.tower) * (1 - (towerFracBefore ?? 0));                      // tower: amount x its deficit
-      const bufferValue = (now.cont - last.cont) - (now.fillDep - last.fillDep);         // amount x (1 - fill before)
-      const withdrawCost = (now.wCont - last.wCont) - (now.fillW - last.fillW);          // amount x (1 - fill after)
+      // ENERGY VALUED BY WHERE IT SITS (2026-11-01, v3 of the hauler reward):
+      // a hauler earns value(where it dropped it) - value(where it took it).
+      // Spawn/extensions are worth 1 per energy (up to what the bank could take),
+      // a tower its deficit (full value up to half empty, tapering to 0 when
+      // full), a container/link STORE_DISCOUNT x (1 - the hauling still needed
+      // to reach the consumers). Piles and ruins are free to take (they decay).
+      // A shuttle in a circle nets zero; container -> hungry base earns >= 20%
+      // of the load. The old withdrawal charge (amount x (1 - fill after))
+      // wiped out exactly that trip, and with the travel charge on top a big
+      // hauler on the live room learned to stand still (2026-11-01).
+      // CREDITED AT DROP-OFF (v3b): nothing is charged when the hauler loads;
+      // the creep remembers what its cargo was worth where it took it (cv, per
+      // energy) and is paid value(destination) - cv when it unloads. Charging at
+      // pickup and paying ~50 ticks later let the per-tick discount (gamma
+      // 0.99) turn every trip negative -- "wait" won (2026-11-01).
+      let v = 0, baseLeft = bankFreeBefore;
+      let cv = this.cargoValue.get(c.id) ?? 0;
+      for (const x of c.xfer ?? []) {
+        const st = world.room.structures.find(s2 => s2.id === x.id);
+        if (!st) continue;
+        if (x.dir === -1) {
+          const val = st.type === "container" || st.type === "link" ? this.storeValue(world, st) : 0;   // ruins: free
+          const held = Math.max(1, c.store);
+          cv = (cv * (held - x.amount) + val * x.amount) / held;
+          continue;
+        }
+        let dest = cv;   // energy put somewhere worth no more than it was
+        if (st.type === "spawn" || st.type === "extension") { const a = Math.min(x.amount, baseLeft); baseLeft -= a; v += a * (1 - cv); continue; }
+        if (st.type === "tower") dest = Math.min(1, 2 * (1 - (towerFracBefore ?? 0)));
+        else if (st.type === "container" || st.type === "link") dest = this.storeValue(world, st);
+        v += x.amount * (dest - cv);
+      }
+      if (c.store === 0) cv = 0;
+      this.cargoValue.set(c.id, cv);
       this.hlast.set(c.id, now);
-      const v = baseValue + bufferValue - withdrawCost - TRAVEL_W * moved;
+      v -= TRAVEL_W * moved;
       value.set(c.id, v);
       this.haulerValue += v;
       this.haulerTicks++;

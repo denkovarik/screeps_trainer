@@ -158,7 +158,8 @@ export class HaulerPolicy {
   readonly readonly: boolean;
   picks: Record<HaulerOption, number> = { load_nearest: 0, load_fullest: 0, wait: 0, dump_base: 0, dump_buffer: 0, dump_tower: 0, dump_link: 0, load_link: 0 };
 
-  constructor(file = path.resolve(process.cwd(), "policies/hauler_extract_q.json"), readonly = false) {
+  // EXTRACT_HAULER_Q: load a different table (evals compare an old one against the new)
+  constructor(file = path.resolve(process.cwd(), process.env.EXTRACT_HAULER_Q ?? "policies/hauler_extract_q.json"), readonly = false) {
     this.file = file;
     this.readonly = readonly;
     this.q = new QLearner(NUM_HAULER_STATES, HAULER_OPTIONS.length, 0.1, 0.99, HAULER_Q_OPTIMISM);
