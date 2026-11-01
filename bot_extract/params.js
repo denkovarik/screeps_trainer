@@ -29,7 +29,8 @@ module.exports = {
     "sendMargin": 5
   },
   "reserve": 0.25,
-  "minerMode": "learned",
+  "minerMode": "rule",
+  "upgraderCap": 2,
   "miner": {
     "options": [
       "to_link",

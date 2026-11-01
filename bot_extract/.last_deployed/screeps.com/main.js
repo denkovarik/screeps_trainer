@@ -221,6 +221,7 @@ function spawnDecision(room, spawn) {
     // while the reserve is closed only one upgrader can be fed: don't replace
     // the ones that would stand idle (2026-11-01; ExtractRun.spawnDecision mirrors)
     if (role === 'upgrader' && roles.reserveIsClosed(room)) q = Math.min(q, 1);
+    if (role === 'upgrader' && params.upgraderCap !== undefined) q = Math.min(q, params.upgraderCap);   // hard cap for now (2026-11-01)
     var have = countRole(room, role);
     if (have >= q) continue;
     var deficit = (q - have) / q;
@@ -232,7 +233,8 @@ function spawnDecision(room, spawn) {
   // bank to reach params.spawnWait of its capacity (bigger bodies); a class
   // with none spawns now with whatever is affordable
   var wait = params.spawnWait || 0;
-  if (countRole(room, pick) > 0 && room.energyAvailable < wait * room.energyCapacityAvailable) return;
+  // miners are the income: below quota they never wait for the bank to fill
+  if (countRole(room, pick) > 0 && pick !== 'harvester' && room.energyAvailable < wait * room.energyCapacityAvailable) return;
   // a miner headed for a source without a built container must CARRY, or
   // its harvest just decays on the ground
   // miners always carry (2026-11-01): a carry-less miner can only drop its

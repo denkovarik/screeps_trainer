@@ -304,7 +304,8 @@ export const RESERVE_ARMS = ["0.25", "0", "0.1", "0.5"] as const;
 // decay already takes). TRAVEL_W: hauler-reward charge per tile a hauler moves.
 export const DROP_W = parseFloat(process.env.EXTRACT_DROP_W ?? "1");
 export const TRAVEL_W = parseFloat(process.env.EXTRACT_TRAVEL_W ?? "0.5");
-export const SPILL_FILL = 0.75;      // minerLink "spill": container fill before the link gets energy
+export const SPILL_FILL = 0.75;
+export const UPGRADER_CAP = parseInt(process.env.EXTRACT_UPGRADER_CAP ?? "2", 10);   // hard cap for now (Dennis, 2026-11-01)      // minerLink "spill": container fill before the link gets energy
 export const LINK_SEND_MARGIN = 5;   // a link only sends to one at least this much closer (travel cost) to the consumers
 
 export class Knobs {
@@ -443,6 +444,7 @@ export class ExtractRun {
   readonly minerMode: MinerMode;
   private mopts = new Map<string, MOpt>();
   private mlast = new Map<string, MCounters>();
+  private wastedSeen = new Map<string, number>();   // per source: sourceWasted already charged
 
   constructor(roomPath: string, episodes = 300, maxTicks = 10000,
               opts: { resume?: boolean; epsilon?: number; builder?: BuilderPolicy; planner?: BuildPlanner; hauler?: HaulerPolicy; miner?: MinerPolicy } = {}) {
@@ -571,6 +573,7 @@ export class ExtractRun {
     if (this.readonly) { try { this.hauler.load(); } catch { /* mid-write */ } }
     this.mopts.clear();
     this.mlast.clear();
+    this.wastedSeen.clear();
     this.miner.resetPicks();
     if (this.readonly) { try { this.miner.load(); } catch { /* mid-write */ } }
     this.startWealth = wealth(world);
@@ -991,6 +994,7 @@ export class ExtractRun {
       if (role === "upgrader") {
         const r = parseFloat(this.picks.get("reserve") ?? "0"), fill = this.reserveFill(world);
         if (r > 0 && fill !== null && fill <= r) q = Math.min(q, 1);
+        q = Math.min(q, UPGRADER_CAP);   // hard cap for now (Dennis, 2026-11-01) -- see CLAUDE.md open issue
       }
       const have = count(role);
       if (have >= q) continue;
@@ -1000,7 +1004,10 @@ export class ExtractRun {
     }
     if (!pick) return;
     const wait = parseFloat(this.picks.get("spawnWait") ?? "0");
-    if (count(pick) > 0 && bankEnergy(world) < wait * bankCapacity(world)) return;
+    // miners are the income: below quota they never wait for the bank to fill
+    // (2026-11-01: a colony whose miners aged out together waited for an 80%
+    // bank that could no longer fill, and died)
+    if (count(pick) > 0 && pick !== "harvester" && bankEnergy(world) < wait * bankCapacity(world)) return;
     const budget = Math.min(bankCapacity(world), bankEnergy(world));
     // a miner headed for a source without a built container must CARRY,
     // or its harvest just decays on the ground
@@ -1174,6 +1181,18 @@ export class ExtractRun {
   private settleMinerOptions(world: World): void {
     const alive = new Map(world.creeps.map(c => [c.id, c]));
     const sp = spawnOf(world);
+    // energy a source's regen just overwrote unmined is charged to the miners
+    // working it (split evenly): a miner that waits while its source is full
+    // pays for the energy lost for good (2026-11-01: a lone miner learned to
+    // wait forever and the colony starved -- waiting had cost nothing)
+    const wasteShare = new Map<string, number>();
+    for (const [srcId, total] of world.sourceWasted) {
+      const fresh = total - (this.wastedSeen.get(srcId) ?? 0);
+      this.wastedSeen.set(srcId, total);
+      if (fresh <= 0) continue;
+      const mine = world.creeps.filter(c => c.role === "harvester" && c.targetId === srcId);
+      for (const c of mine) wasteShare.set(c.id, (wasteShare.get(c.id) ?? 0) + fresh / mine.length);
+    }
     for (const c of world.creeps) {
       if (c.role !== "harvester") continue;
       const now: MCounters = { link: c.deliveredBy.link ?? 0, cont: c.deliveredBy.container ?? 0,
@@ -1200,6 +1219,7 @@ export class ExtractRun {
       if (now.dropped > last.dropped) r -= (now.dropped - last.dropped) * DROP_W;
       if (now.x !== last.x || now.y !== last.y) r -= TRAVEL_W;
       r -= c.bodyCost / 1500;
+      r -= wasteShare.get(c.id) ?? 0;
       opt.reward += opt.gammaPow * r;
       opt.gammaPow *= this.miner.q.gamma;
       opt.ticks++;

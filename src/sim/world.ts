@@ -134,6 +134,7 @@ export type World = {
   energyMined: number;   // lifetime harvest total (survives creep deaths)
   energyWasted: number;
   energyDroppedBy: Record<string, number>;   // the same, by the dropping creep's role (diagnostics)
+  sourceWasted: Map<string, number>;   // per source: energy regen overwrote unmined
   energyDropped: number;   // harvest that fell on the GROUND (no room in the creep, no container under it) -- it decays
   // Extraction accounting (2026-10-24). energyBanked: what the spawn-sink
   // absorbed above its capacity (the "consumer" that extraction mode
@@ -448,6 +449,7 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     energyMined: 0,
     energyWasted: 0,
     energyDropped: 0,
+    sourceWasted: new Map(),
     energyDroppedBy: {},
     energyBanked: 0,
     energySpentSpawning: 0,
@@ -874,7 +876,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
 
   // Source regeneration: a source refills to capacity SOURCE_REGEN_TICKS
   // after it first drops below full.
-  for (const src of world.sourceEnergy.values()) {
+  for (const [srcId, src] of world.sourceEnergy) {
     if (src.energy < src.capacity && src.regenAt === null) {
       src.regenAt = world.tick + SOURCE_REGEN_TICKS;
     }
@@ -882,6 +884,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       // energy still in the tank when regen overwrites it = extraction we
       // could have made this cycle but didn't
       world.energyWasted += src.energy;
+      world.sourceWasted.set(srcId, (world.sourceWasted.get(srcId) ?? 0) + src.energy);   // per source (miner reward)
 
       src.energy = src.capacity;
       src.regenAt = null;

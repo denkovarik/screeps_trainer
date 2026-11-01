@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Knobs, ROAD_LAMBDA, HEAT_ARMS, HEAT_PAYBACK, HEAT_PERIOD, SPAWN_WAIT_ARMS, MINER_LINK_ARMS, LINK_SEND_ARMS, RESERVE_ARMS,
-         LINK_SEND_MARGIN } from "./extract.js";
+         LINK_SEND_MARGIN, UPGRADER_CAP } from "./extract.js";
 import { BUILD_ORDERS, BUILDER_OPTIONS, COST_EDGES, NEAR_EDGES, NUM_BUILDER_STATES, STORE_MIN, SPAWN_MIN,
          OPTION_TICK_CAP, SITE_COST_SCALE, SITE_PROGRESS_BONUS, SITE_TEMPERATURE, SITE_CANDIDATES,
          type BuilderSave } from "./builder_policy.js";
@@ -39,7 +39,7 @@ const KNOB_ARMS: Record<string, string[]> = {
 // `buildOrderOverride`: ship a buildOrder arm other than the knob's best --
 // the human's explicit call (2026-10-25: "learned" once the planner tied the
 // best fixed ordering in eval_order.ts). Recorded in params as such.
-export function writeExtractParams(room?: string, buildOrderOverride?: string): string {
+export function writeExtractParams(room?: string, buildOrderOverride?: string, minerModeOverride?: string): string {
   const dir = path.resolve(process.cwd(), "policies");
   let file: string;
   if (room) file = path.join(dir, `extract.${room}.json`);
@@ -88,7 +88,8 @@ export function writeExtractParams(room?: string, buildOrderOverride?: string): 
     reserve: parseFloat(best("reserve")),
     // the learned miner (miner_policy.ts): 'learned' when a table ships (q_miner.js),
     // else the link-first rule
-    minerMode: fs.existsSync(path.resolve(process.cwd(), "policies/miner_extract_q.json")) ? "learned" : "rule",
+    minerMode: minerModeOverride ?? (fs.existsSync(path.resolve(process.cwd(), "policies/miner_extract_q.json")) ? "learned" : "rule"),
+    upgraderCap: UPGRADER_CAP,   // hard cap for now (2026-11-01, CLAUDE.md open issue)
     miner: { options: [...MINER_OPTIONS], optionTicks: MINER_OPTION_TICKS, fillEdges: FILL_EDGES, numStates: NUM_MINER_STATES },
     // the builder class's encoder constants: roles.js must bucket exactly as
     // builder_policy.ts did when the table in q_builder.js was learned
@@ -206,8 +207,10 @@ if (process.argv[1] && /codegen_extract\.ts$/.test(process.argv[1])) {
   const argv = process.argv.slice(2);
   const boIdx = argv.indexOf("--build-order");
   const override = boIdx !== -1 ? argv[boIdx + 1] : undefined;
-  const roomArg = argv.find((a, i) => !a.startsWith("--") && i !== boIdx + 1);
-  const out = writeExtractParams(roomArg, override);
+  const mmIdx = argv.indexOf("--miner-mode");   // rule | learned (human override)
+  const minerMode = mmIdx !== -1 ? argv[mmIdx + 1] : undefined;
+  const roomArg = argv.find((a, i) => !a.startsWith("--") && i !== boIdx + 1 && i !== mmIdx + 1);
+  const out = writeExtractParams(roomArg, override, minerMode);
   console.log("wrote " + out);
   console.log(fs.readFileSync(out, "utf8").split("\n").slice(3, 20).join("\n"));
   for (const w of [writeBuilderTable, writePlannerTable, writeHaulerTable, writeMinerTable]) {
