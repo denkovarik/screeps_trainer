@@ -343,6 +343,7 @@ module.exports.loop = function () {
       if (!plan || plan.replan || plan.spawnId !== spawn.id) plan = Memory.extract[rn] = planFor(room, spawn);
       recordHeat(room, plan);
       defend(room);
+      roles.runLinks(room);   // links fire toward the consumers (2026-11-01)
       if (Game.time % SPAWN_PERIOD === 0) {
         construct(room, spawn, plan);
         spawnDecision(room, spawn);

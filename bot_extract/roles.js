@@ -109,7 +109,7 @@ function deliveryTarget(creep) {
 }
 
 // Best pile or container to load from: amount / (1 + distance).
-function pickupTarget(creep) {
+function pickupTarget(creep, closed) {
   var best = null, bestScore = 0;
   var piles = creep.room.find(FIND_DROPPED_RESOURCES, { filter: function (r) {
     return r.resourceType === RESOURCE_ENERGY && r.amount >= MIN_PILE;
@@ -118,8 +118,8 @@ function pickupTarget(creep) {
     var sc = piles[i].amount / (1 + cheb(creep.pos, piles[i].pos));
     if (sc > bestScore) { bestScore = sc; best = { kind: 'pile', t: piles[i], amount: piles[i].amount }; }
   }
-  var conts = creep.room.find(FIND_STRUCTURES, { filter: function (s) {
-    return s.structureType === STRUCTURE_CONTAINER && s.store.getUsedCapacity(RESOURCE_ENERGY) >= MIN_PILE;
+  var conts = closed ? [] : creep.room.find(FIND_STRUCTURES, { filter: function (s) {
+    return (s.structureType === STRUCTURE_CONTAINER || s.structureType === STRUCTURE_LINK) && s.store.getUsedCapacity(RESOURCE_ENERGY) >= MIN_PILE;
   } });
   // ruins and tombstones hold energy too (ex-novice rooms: a decayed base's
   // storage/towers/extensions) and withdraw works on them like a container
@@ -145,12 +145,79 @@ function spawnOf(room) {
   return sp.length ? sp[0] : null;
 }
 
+// ---------------------------------------------------------------- links
+// (2026-11-01, mirrors ExtractRun's link rule.) A link's CONSUMER COST is the
+// travel cost from it to the nearer of spawn and controller -- cached per link
+// in Memory, refreshed every 1500 ticks. The receiving link is the one nearest
+// the consumers; a link only ever sends to one clearly nearer than itself.
+var LINK_SEND_MARGIN = (params.link && params.link.sendMargin) || 5;
+var linkCache = { time: -1, room: null, v: null };
+function linkInfo(room) {
+  if (linkCache.time === Game.time && linkCache.room === room.name) return linkCache.v;
+  var links = room.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_LINK } });
+  var mem = Memory.extract[room.name] || (Memory.extract[room.name] = {});
+  var lc = mem.linkCost || (mem.linkCost = {});
+  var sp = spawnOf(room), cost = {}, minC = Infinity, recv = null;
+  for (var i = 0; i < links.length; i++) {
+    var l = links[i], c = lc[l.id];
+    if (!c || Game.time - c.t > 1500) {
+      var v = Math.min(sp ? travelCost(l.pos, sp.pos) : Infinity, travelCost(l.pos, room.controller.pos));
+      c = lc[l.id] = { v: v, t: Game.time };
+    }
+    cost[l.id] = c.v;
+    if (c.v < minC) { minC = c.v; recv = l; }
+  }
+  for (var id in lc) if (cost[id] === undefined) delete lc[id];
+  var v2 = { links: links, cost: cost, minC: minC, recv: links.length > 1 ? recv : null };
+  linkCache = { time: Game.time, room: room.name, v: v2 };
+  return v2;
+}
+// The link `l` would send to now (nearer the consumers, with room), or null.
+function linkTargetOf(room, l) {
+  var li = linkInfo(room), best = null, bestC = li.cost[l.id] - LINK_SEND_MARGIN;
+  for (var i = 0; i < li.links.length; i++) {
+    var t = li.links[i];
+    if (t.id === l.id || t.store.getFreeCapacity(RESOURCE_ENERGY) === 0) continue;
+    if (li.cost[t.id] < bestC) { bestC = li.cost[t.id]; best = t; }
+  }
+  return best;
+}
+// Fire every link that holds params.linkSend energy (main.js calls this each tick).
+function runLinks(room) {
+  var li = linkInfo(room);
+  if (li.links.length < 2) return;
+  var thresh = Math.min(params.linkSend || 400, 800);
+  for (var i = 0; i < li.links.length; i++) {
+    var l = li.links[i];
+    if (l.cooldown > 0 || l.store.getUsedCapacity(RESOURCE_ENERGY) < Math.min(thresh, l.store.getCapacity(RESOURCE_ENERGY))) continue;
+    var t = linkTargetOf(room, l);
+    if (t) l.transferEnergy(t);
+  }
+}
+
+// RESERVE (params.reserve): upgraders may draw on containers + links (and the
+// spawn) only while those hold more than this fraction of their capacity; the
+// oldest upgrader is always fed so the controller never starves.
+function reserveClosed(creep) {
+  var r = params.reserve || 0;
+  if (r <= 0 || creep.memory.role !== 'upgrader') return false;
+  var e = 0, cap = 0;
+  var stores = creep.room.find(FIND_STRUCTURES, { filter: function (s) {
+    return s.structureType === STRUCTURE_CONTAINER || s.structureType === STRUCTURE_LINK; } });
+  for (var i = 0; i < stores.length; i++) { e += stores[i].store.getUsedCapacity(RESOURCE_ENERGY); cap += stores[i].store.getCapacity(RESOURCE_ENERGY); }
+  if (cap === 0 || e / cap > r) return false;
+  var first = null;
+  for (var n in Game.creeps) if (Game.creeps[n].memory.role === 'upgrader' && (!first || n < first)) first = n;
+  return creep.name !== first;
+}
+
 // Load from piles/containers first; tap the spawn only when it is nearly
 // full (upgraders and builders share this).
 function loadIntent(creep, fallback) {
-  var p = pickupTarget(creep);
+  var closed = reserveClosed(creep);
+  var p = pickupTarget(creep, closed);
   var sp = spawnOf(creep.room);
-  var spawnE = sp ? sp.store.getUsedCapacity(RESOURCE_ENERGY) : 0;
+  var spawnE = sp && !closed ? sp.store.getUsedCapacity(RESOURCE_ENERGY) : 0;
   if (p && (p.amount >= 50 || spawnE < 250)) return take(creep, p);
   if (sp && spawnE >= 250) {
     if (cheb(creep.pos, sp.pos) <= 1) return creep.withdraw(sp, RESOURCE_ENERGY);
@@ -188,6 +255,14 @@ function pickSource(creep) {
 function minerDeposit(creep, cont, onCont) {
   var free = creep.store.getFreeCapacity(RESOURCE_ENERGY);
   if (creep.store.getCapacity(RESOURCE_ENERGY) === 0) return false;
+  // a link beside it first (params.minerLink "link"), while haulers are alive
+  // to empty the receiving end
+  if ((params.minerLink || 'link') === 'link' && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0 &&
+      creep.room.find(FIND_MY_CREEPS, { filter: function (c) { return c.memory.role === 'transporter'; } }).length > 0) {
+    var link = creep.pos.findInRange(FIND_MY_STRUCTURES, 1, { filter: function (s) {
+      return s.structureType === STRUCTURE_LINK && s.store.getFreeCapacity(RESOURCE_ENERGY) > 0; } })[0];
+    if (link) { creep.transfer(link, RESOURCE_ENERGY); return false; }
+  }
   if (onCont && cont.store.getFreeCapacity(RESOURCE_ENERGY) > 0) return false;
   if (cont && !onCont && cheb(creep.pos, cont.pos) <= 1 && cont.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
       creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
@@ -365,7 +440,8 @@ function haulerStores(room) {
   var hasLoad = function (o) { return o.store && o.store.getUsedCapacity(RESOURCE_ENERGY) >= HP.storeMin; };
   var piles = room.find(FIND_DROPPED_RESOURCES, { filter: function (r) { return r.resourceType === RESOURCE_ENERGY && r.amount >= HP.storeMin; } })
     .map(function (r) { return { t: r, amount: r.amount, kind: 'pile' }; });
-  var conts = room.find(FIND_STRUCTURES, { filter: function (s) { return s.structureType === STRUCTURE_CONTAINER && hasLoad(s); } })
+  var conts = room.find(FIND_STRUCTURES, { filter: function (s) {
+      return (s.structureType === STRUCTURE_CONTAINER || s.structureType === STRUCTURE_LINK) && hasLoad(s); } })
     .concat(room.find(FIND_RUINS, { filter: hasLoad }), room.find(FIND_TOMBSTONES, { filter: hasLoad }))
     .map(function (s) { return { t: s, amount: s.store.getUsedCapacity(RESOURCE_ENERGY), kind: 'container' }; });
   return piles.concat(conts);
@@ -422,18 +498,33 @@ function haulerFeatures(creep) {
     towerFill: levelBucket(mt.towerFrac === null ? 1 : mt.towerFrac, HP.towerEdges),
     repairNeeded: mt.worstHealth !== null && mt.worstHealth < HP.repairEdge
   };
+  // links: dump_link goes to the nearest link with room that would send ON
+  // (not the receiving link, not where the load came from); load_link
+  // empties the receiving link once it holds a load
+  var li = linkInfo(room), dlink = null, dd = Infinity;
+  for (var j = 0; j < li.links.length; j++) {
+    var l = li.links[j];
+    if (l.store.getFreeCapacity(RESOURCE_ENERGY) === 0 || creep.memory.loadedFrom === l.id) continue;
+    if (!(li.links.length > 1 && li.cost[l.id] - LINK_SEND_MARGIN > li.minC)) continue;
+    var dl = cheb(l.pos, creep.pos);
+    if (dl < dd) { dd = dl; dlink = l; }
+  }
+  var recv = li.recv && li.recv.store.getUsedCapacity(RESOURCE_ENERGY) >= HP.storeMin ? li.recv : null;
+  f.linkReady = recv !== null;
   var ctx = {
     anyStore: stores.length > 0,
     baseFree: bank < cap,
     bufferFree: !!buf && buf.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && creep.memory.loadedFrom !== buf.id,
-    towerFree: mt.towerFree
+    towerFree: mt.towerFree,
+    linkFree: dlink !== null,
+    linkLoad: recv !== null
   };
-  return { f: f, ctx: ctx, nearest: nearest, fullest: fullest, buffer: buf, tower: mt.lowestTower };
+  return { f: f, ctx: ctx, nearest: nearest, fullest: fullest, buffer: buf, tower: mt.lowestTower, link: dlink, recv: recv };
 }
 
 function noteHaulerPick(a) {
   var st = Memory.extract.haulerPicks || (Memory.extract.haulerPicks = { near: 0, full: 0, wait: 0, base: 0, buffer: 0, tower: 0 });
-  var key = ['near', 'full', 'wait', 'base', 'buffer', 'tower'][a];
+  var key = ['near', 'full', 'wait', 'base', 'buffer', 'tower', 'toLink', 'fromLink'][a];
   st[key] = (st[key] || 0) + 1;
 }
 
@@ -452,11 +543,12 @@ function runHauler(creep) {
     for (var i = 1; i < valid.length; i++) if (qHauler.q[base + valid[i]] > qHauler.q[base + a]) a = valid[i];
     noteHaulerPick(a);
     var target = a === H_LOAD_NEAREST ? view.nearest : a === H_LOAD_FULLEST ? view.fullest : a === H_DUMP_BUFFER ? view.buffer
+      : a === H_DUMP_LINK ? view.link : a === H_LOAD_LINK ? view.recv
       : a === H_DUMP_TOWER ? view.tower : null;
     opt = m.hopt = { a: a, loaded: loaded, target: target ? (target.t ? target.t.id : target.id) : null, t0: Game.time };
   }
   if (opt.a === H_WAIT) return;
-  if (opt.a === H_LOAD_NEAREST || opt.a === H_LOAD_FULLEST) {
+  if (opt.a === H_LOAD_NEAREST || opt.a === H_LOAD_FULLEST || opt.a === H_LOAD_LINK) {
     var t = Game.getObjectById(opt.target);
     var amount = t ? (t.amount !== undefined ? t.amount : (t.store ? t.store.getUsedCapacity(RESOURCE_ENERGY) : 0)) : 0;
     if (!t || amount <= 0) { delete m.hopt; return; }
@@ -468,7 +560,7 @@ function runHauler(creep) {
     smartMove(creep, t);
     return;
   }
-  if (opt.a === H_DUMP_BUFFER || opt.a === H_DUMP_TOWER) {
+  if (opt.a === H_DUMP_BUFFER || opt.a === H_DUMP_TOWER || opt.a === H_DUMP_LINK) {
     var buf = Game.getObjectById(opt.target);
     if (!buf || buf.store.getFreeCapacity(RESOURCE_ENERGY) === 0) { delete m.hopt; return; }
     if (cheb(creep.pos, buf.pos) <= 1) creep.transfer(buf, RESOURCE_ENERGY);
@@ -579,7 +671,8 @@ function storeTargets(room, sitePos) {
   var hasLoad = function (o) { return o.store && o.store.getUsedCapacity(RESOURCE_ENERGY) >= BP.storeMin; };
   var piles = room.find(FIND_DROPPED_RESOURCES, { filter: function (r) { return r.resourceType === RESOURCE_ENERGY && r.amount >= BP.storeMin; } });
   out = out.concat(piles,
-    room.find(FIND_STRUCTURES, { filter: function (s) { return s.structureType === STRUCTURE_CONTAINER && hasLoad(s); } }),
+    room.find(FIND_STRUCTURES, { filter: function (s) {
+      return (s.structureType === STRUCTURE_CONTAINER || s.structureType === STRUCTURE_LINK) && hasLoad(s); } }),
     room.find(FIND_RUINS, { filter: hasLoad }), room.find(FIND_TOMBSTONES, { filter: hasLoad }),
     room.find(FIND_MY_SPAWNS, { filter: function (s) { return s.store.getUsedCapacity(RESOURCE_ENERGY) >= BP.spawnMin; } }));
   out.sort(function (a, b) { return cheb(a.pos, sitePos) - cheb(b.pos, sitePos); });
@@ -863,6 +956,7 @@ module.exports = {
   upgrader: runUpgrader,
   builder: runBuilder,
   yieldToNeighbors: yieldToNeighbors,
+  runLinks: runLinks,
   // pure pieces of the builder class, exported so the trainer's mirror test
   // (src/rl/verify_builder_mirror.ts) can prove bot and sim encode alike
   _builder: { encodeState: encodeState, bucket: bucket, validOptions: validOptions, pickSite: pickSite, chooseOption: chooseOption,

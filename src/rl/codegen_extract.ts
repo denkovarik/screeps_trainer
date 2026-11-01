@@ -8,7 +8,8 @@
 //   npx tsx src/rl/codegen_extract.ts [ROOM]      (default: newest save)
 import fs from "node:fs";
 import path from "node:path";
-import { Knobs, ROAD_LAMBDA, HEAT_ARMS, HEAT_PAYBACK, HEAT_PERIOD, SPAWN_WAIT_ARMS } from "./extract.js";
+import { Knobs, ROAD_LAMBDA, HEAT_ARMS, HEAT_PAYBACK, HEAT_PERIOD, SPAWN_WAIT_ARMS, MINER_LINK_ARMS, LINK_SEND_ARMS, RESERVE_ARMS,
+         LINK_SEND_MARGIN } from "./extract.js";
 import { BUILD_ORDERS, BUILDER_OPTIONS, COST_EDGES, NEAR_EDGES, NUM_BUILDER_STATES, STORE_MIN, SPAWN_MIN,
          OPTION_TICK_CAP, SITE_COST_SCALE, SITE_PROGRESS_BONUS, SITE_TEMPERATURE, SITE_CANDIDATES,
          type BuilderSave } from "./builder_policy.js";
@@ -29,6 +30,9 @@ const KNOB_ARMS: Record<string, string[]> = {
   buildOrder: [...BUILD_ORDERS],
   spawnWait: [...SPAWN_WAIT_ARMS],
   heatRoads: [...HEAT_ARMS],
+  minerLink: [...MINER_LINK_ARMS],
+  linkSend: [...LINK_SEND_ARMS],
+  reserve: [...RESERVE_ARMS],
 };
 
 // `buildOrderOverride`: ship a buildOrder arm other than the knob's best --
@@ -75,6 +79,12 @@ export function writeExtractParams(room?: string, buildOrderOverride?: string): 
     // bank fill required before a non-emergency spawn (main.js spawnDecision)
     spawnWait: parseFloat(best("spawnWait")),
     heat: { period: HEAT_PERIOD },
+    // links (2026-11-01): what a miner beside a link does, how full a link gets
+    // before it fires, the firing rule's margin; the upgraders' reserve
+    minerLink: best("minerLink"),
+    linkSend: parseInt(best("linkSend"), 10),
+    link: { sendMargin: LINK_SEND_MARGIN },
+    reserve: parseFloat(best("reserve")),
     // the builder class's encoder constants: roles.js must bucket exactly as
     // builder_policy.ts did when the table in q_builder.js was learned
     builder: { options: [...BUILDER_OPTIONS], costEdges: COST_EDGES, nearEdges: NEAR_EDGES,

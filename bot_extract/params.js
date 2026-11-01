@@ -3,11 +3,11 @@
 // body pools sorted by fitness). Everything else in bot_extract/ is static rule code.
 module.exports = {
   "trainedOn": "W47N5",
-  "episodes": 6042,
-  "savedAt": "2026-10-26T20:10:23.542Z",
+  "episodes": 9062,
+  "savedAt": "2026-11-01T17:18:51.013Z",
   "quotas": {
     "harvester": 4,
-    "transporter": 4,
+    "transporter": 1,
     "upgrader": 5,
     "builder": 2
   },
@@ -23,6 +23,12 @@ module.exports = {
   "heat": {
     "period": 2000
   },
+  "minerLink": "link",
+  "linkSend": 800,
+  "link": {
+    "sendMargin": 5
+  },
+  "reserve": 0.25,
   "builder": {
     "options": [
       "fetch_store",
@@ -69,7 +75,9 @@ module.exports = {
       "wait",
       "dump_base",
       "dump_buffer",
-      "dump_tower"
+      "dump_tower",
+      "dump_link",
+      "load_link"
     ],
     "costEdges": [
       20,
@@ -96,297 +104,297 @@ module.exports = {
     "storeMin": 50,
     "optionTickCap": 200,
     "waitTicks": 50,
-    "numStates": 2592,
+    "numStates": 5184,
     "towerFillW": 2,
     "repairW": 1
   },
   "bodies": {
     "harvester": [
       {
-        "work": 6,
+        "work": 5,
         "carry": 2,
-        "move": 1,
-        "cost": 750,
-        "fitness": 6.33
-      },
-      {
-        "work": 6,
-        "carry": 1,
-        "move": 3,
-        "cost": 800,
-        "fitness": 6.013
-      },
-      {
-        "work": 6,
-        "carry": 1,
-        "move": 2,
-        "cost": 750,
-        "fitness": 5.896
-      },
-      {
-        "work": 7,
-        "carry": 0,
-        "move": 2,
-        "cost": 800,
-        "fitness": 5.661
-      },
-      {
-        "work": 6,
-        "carry": 1,
-        "move": 1,
-        "cost": 700,
-        "fitness": 5.542
-      },
-      {
-        "work": 6,
-        "carry": 0,
         "move": 2,
         "cost": 700,
-        "fitness": 5.489
+        "fitness": 8.506
       },
       {
-        "work": 6,
-        "carry": 0,
-        "move": 3,
-        "cost": 750,
-        "fitness": 5.403
-      },
-      {
-        "work": 7,
-        "carry": 0,
-        "move": 1,
-        "cost": 750,
-        "fitness": 5.318
-      },
-      {
-        "work": 6,
-        "carry": 0,
+        "work": 10,
+        "carry": 1,
         "move": 4,
-        "cost": 800,
-        "fitness": 5.275
+        "cost": 1250,
+        "fitness": 8.305
       },
       {
-        "work": 6,
-        "carry": 0,
-        "move": 1,
-        "cost": 650,
-        "fitness": 5.011
+        "work": 10,
+        "carry": 3,
+        "move": 5,
+        "cost": 1400,
+        "fitness": 8.17
+      },
+      {
+        "work": 10,
+        "carry": 1,
+        "move": 8,
+        "cost": 1450,
+        "fitness": 8.058
+      },
+      {
+        "work": 11,
+        "carry": 1,
+        "move": 5,
+        "cost": 1400,
+        "fitness": 7.942
+      },
+      {
+        "work": 11,
+        "carry": 1,
+        "move": 2,
+        "cost": 1250,
+        "fitness": 7.407
+      },
+      {
+        "work": 10,
+        "carry": 1,
+        "move": 3,
+        "cost": 1200,
+        "fitness": 6.856
+      },
+      {
+        "work": 11,
+        "carry": 1,
+        "move": 4,
+        "cost": 1350,
+        "fitness": 6.537
+      },
+      {
+        "work": 10,
+        "carry": 3,
+        "move": 4,
+        "cost": 1350,
+        "fitness": 6.181
+      },
+      {
+        "work": 10,
+        "carry": 1,
+        "move": 7,
+        "cost": 1400,
+        "fitness": 6.158
       }
     ],
     "upgrader": [
       {
-        "work": 5,
-        "carry": 2,
+        "work": 8,
+        "carry": 9,
+        "move": 3,
+        "cost": 1400,
+        "fitness": 3.833
+      },
+      {
+        "work": 9,
+        "carry": 9,
+        "move": 5,
+        "cost": 1600,
+        "fitness": 3.597
+      },
+      {
+        "work": 9,
+        "carry": 10,
+        "move": 5,
+        "cost": 1650,
+        "fitness": 3.517
+      },
+      {
+        "work": 10,
+        "carry": 7,
         "move": 4,
-        "cost": 800,
-        "fitness": 2.235
+        "cost": 1550,
+        "fitness": 3.443
       },
       {
-        "work": 4,
-        "carry": 4,
+        "work": 10,
+        "carry": 7,
         "move": 3,
-        "cost": 750,
-        "fitness": 2.146
+        "cost": 1500,
+        "fitness": 3.425
       },
       {
-        "work": 5,
-        "carry": 3,
-        "move": 3,
-        "cost": 800,
-        "fitness": 2.133
-      },
-      {
-        "work": 4,
-        "carry": 5,
-        "move": 3,
-        "cost": 800,
-        "fitness": 2.12
-      },
-      {
-        "work": 5,
-        "carry": 3,
-        "move": 2,
-        "cost": 750,
-        "fitness": 2.1
-      },
-      {
-        "work": 5,
-        "carry": 2,
-        "move": 3,
-        "cost": 750,
-        "fitness": 2.077
-      },
-      {
-        "work": 4,
-        "carry": 4,
-        "move": 4,
-        "cost": 800,
-        "fitness": 1.933
-      },
-      {
-        "work": 4,
-        "carry": 4,
-        "move": 2,
-        "cost": 700,
-        "fitness": 1.916
-      },
-      {
-        "work": 5,
-        "carry": 4,
-        "move": 1,
-        "cost": 750,
-        "fitness": 1.815
-      },
-      {
-        "work": 4,
+        "work": 10,
         "carry": 6,
-        "move": 2,
-        "cost": 800,
-        "fitness": 1.813
+        "move": 3,
+        "cost": 1450,
+        "fitness": 3.385
+      },
+      {
+        "work": 9,
+        "carry": 9,
+        "move": 4,
+        "cost": 1550,
+        "fitness": 3.261
+      },
+      {
+        "work": 7,
+        "carry": 8,
+        "move": 3,
+        "cost": 1250,
+        "fitness": 3.128
+      },
+      {
+        "work": 9,
+        "carry": 8,
+        "move": 4,
+        "cost": 1500,
+        "fitness": 3.087
+      },
+      {
+        "work": 9,
+        "carry": 7,
+        "move": 4,
+        "cost": 1450,
+        "fitness": 3.018
       }
     ],
     "builder": [
       {
-        "work": 4,
+        "work": 1,
+        "carry": 2,
+        "move": 2,
+        "cost": 300,
+        "fitness": 0.828
+      },
+      {
+        "work": 6,
+        "carry": 7,
+        "move": 3,
+        "cost": 1100,
+        "fitness": 0.8
+      },
+      {
+        "work": 6,
+        "carry": 4,
+        "move": 4,
+        "cost": 1000,
+        "fitness": 0.737
+      },
+      {
+        "work": 6,
+        "carry": 6,
+        "move": 3,
+        "cost": 1050,
+        "fitness": 0.6
+      },
+      {
+        "work": 6,
         "carry": 5,
         "move": 3,
-        "cost": 800,
-        "fitness": 1.527
+        "cost": 1000,
+        "fitness": 0.494
       },
       {
-        "work": 3,
+        "work": 6,
         "carry": 3,
         "move": 4,
-        "cost": 650,
-        "fitness": 1.35
+        "cost": 950,
+        "fitness": 0.469
       },
       {
-        "work": 5,
+        "work": 1,
         "carry": 1,
-        "move": 3,
-        "cost": 700,
-        "fitness": 1.129
+        "move": 2,
+        "cost": 250,
+        "fitness": 0.437
       },
       {
-        "work": 4,
-        "carry": 2,
+        "work": 6,
+        "carry": 1,
         "move": 4,
-        "cost": 700,
-        "fitness": 1.004
+        "cost": 850,
+        "fitness": 0.4
+      },
+      {
+        "work": 6,
+        "carry": 6,
+        "move": 4,
+        "cost": 1100,
+        "fitness": 0.4
       },
       {
         "work": 5,
         "carry": 2,
         "move": 3,
         "cost": 750,
-        "fitness": 0.978
-      },
-      {
-        "work": 2,
-        "carry": 1,
-        "move": 3,
-        "cost": 400,
-        "fitness": 0.923
-      },
-      {
-        "work": 4,
-        "carry": 2,
-        "move": 3,
-        "cost": 650,
-        "fitness": 0.91
-      },
-      {
-        "work": 3,
-        "carry": 2,
-        "move": 3,
-        "cost": 550,
-        "fitness": 0.861
-      },
-      {
-        "work": 2,
-        "carry": 2,
-        "move": 4,
-        "cost": 500,
-        "fitness": 0.719
-      },
-      {
-        "work": 1,
-        "carry": 3,
-        "move": 1,
-        "cost": 300,
-        "fitness": 0.48
+        "fitness": 0.3
       }
     ],
     "transporter": [
       {
         "work": 0,
-        "carry": 2,
+        "carry": 7,
         "move": 8,
-        "cost": 500,
-        "fitness": 4
-      },
-      {
-        "work": 0,
-        "carry": 2,
-        "move": 1,
-        "cost": 150,
-        "fitness": 3.558
-      },
-      {
-        "work": 0,
-        "carry": 2,
-        "move": 14,
-        "cost": 800,
-        "fitness": 3.396
+        "cost": 750,
+        "fitness": 8.867
       },
       {
         "work": 0,
         "carry": 2,
         "move": 6,
         "cost": 400,
-        "fitness": 3.374
-      },
-      {
-        "work": 0,
-        "carry": 2,
-        "move": 10,
-        "cost": 600,
-        "fitness": 3.333
+        "fitness": 7.514
       },
       {
         "work": 0,
         "carry": 2,
         "move": 3,
         "cost": 250,
-        "fitness": 3.267
+        "fitness": 7.358
       },
       {
         "work": 0,
         "carry": 2,
-        "move": 2,
-        "cost": 200,
-        "fitness": 3.256
+        "move": 9,
+        "cost": 550,
+        "fitness": 7.225
       },
       {
         "work": 0,
         "carry": 2,
-        "move": 12,
-        "cost": 700,
-        "fitness": 3.17
+        "move": 8,
+        "cost": 500,
+        "fitness": 7.223
       },
       {
         "work": 0,
-        "carry": 2,
-        "move": 11,
+        "carry": 8,
+        "move": 5,
         "cost": 650,
-        "fitness": 3.049
+        "fitness": 7.012
       },
       {
         "work": 0,
         "carry": 2,
         "move": 7,
         "cost": 450,
-        "fitness": 3.037
+        "fitness": 6.678
+      },
+      {
+        "work": 0,
+        "carry": 2,
+        "move": 2,
+        "cost": 200,
+        "fitness": 6.132
+      },
+      {
+        "work": 0,
+        "carry": 9,
+        "move": 5,
+        "cost": 700,
+        "fitness": 5.7
+      },
+      {
+        "work": 0,
+        "carry": 1,
+        "move": 1,
+        "cost": 100,
+        "fitness": 5.37
       }
     ]
   }
