@@ -218,6 +218,9 @@ function spawnDecision(room, spawn) {
     var role = SPAWN_ORDER[i];
     var q = params.quotas[role] || 0;
     if (role === 'builder' && sites === 0) q = 0;
+    // while the reserve is closed only one upgrader can be fed: don't replace
+    // the ones that would stand idle (2026-11-01; ExtractRun.spawnDecision mirrors)
+    if (role === 'upgrader' && roles.reserveIsClosed(room)) q = Math.min(q, 1);
     var have = countRole(room, role);
     if (have >= q) continue;
     var deficit = (q - have) / q;

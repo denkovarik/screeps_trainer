@@ -198,14 +198,18 @@ function runLinks(room) {
 // RESERVE (params.reserve): upgraders may draw on containers + links (and the
 // spawn) only while those hold more than this fraction of their capacity; the
 // oldest upgrader is always fed so the controller never starves.
-function reserveClosed(creep) {
+// true when containers + links hold no more than params.reserve of their capacity
+function reserveIsClosed(room) {
   var r = params.reserve || 0;
-  if (r <= 0 || creep.memory.role !== 'upgrader') return false;
+  if (r <= 0) return false;
   var e = 0, cap = 0;
-  var stores = creep.room.find(FIND_STRUCTURES, { filter: function (s) {
+  var stores = room.find(FIND_STRUCTURES, { filter: function (s) {
     return s.structureType === STRUCTURE_CONTAINER || s.structureType === STRUCTURE_LINK; } });
   for (var i = 0; i < stores.length; i++) { e += stores[i].store.getUsedCapacity(RESOURCE_ENERGY); cap += stores[i].store.getCapacity(RESOURCE_ENERGY); }
-  if (cap === 0 || e / cap > r) return false;
+  return cap > 0 && e / cap <= r;
+}
+function reserveClosed(creep) {
+  if (creep.memory.role !== 'upgrader' || !reserveIsClosed(creep.room)) return false;
   var first = null;
   for (var n in Game.creeps) if (Game.creeps[n].memory.role === 'upgrader' && (!first || n < first)) first = n;
   return creep.name !== first;
@@ -1039,6 +1043,7 @@ module.exports = {
   builder: runBuilder,
   yieldToNeighbors: yieldToNeighbors,
   runLinks: runLinks,
+  reserveIsClosed: reserveIsClosed,
   // pure pieces of the builder class, exported so the trainer's mirror test
   // (src/rl/verify_builder_mirror.ts) can prove bot and sim encode alike
   _builder: { encodeState: encodeState, bucket: bucket, validOptions: validOptions, pickSite: pickSite, chooseOption: chooseOption,

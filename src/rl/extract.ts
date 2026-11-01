@@ -986,6 +986,12 @@ export class ExtractRun {
     for (const role of SPAWN_ORDER) {
       let q = this.quota(role);
       if (role === "builder" && world.constructionSites.length === 0) q = 0;
+      // while the reserve is closed only one upgrader can be fed: don't replace
+      // the idle ones (Dennis, 2026-11-01: four idle upgraders kept being respawned)
+      if (role === "upgrader") {
+        const r = parseFloat(this.picks.get("reserve") ?? "0"), fill = this.reserveFill(world);
+        if (r > 0 && fill !== null && fill <= r) q = Math.min(q, 1);
+      }
       const have = count(role);
       if (have >= q) continue;
       const deficit = (q - have) / q;
