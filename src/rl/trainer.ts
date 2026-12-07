@@ -167,7 +167,15 @@ export class TrainingRun {
     const run = new TrainingRun(roomPath, 0, maxTicks, policies);
     run.finished = true;
     run.epsilon = 0;
+    // the learned build order too, if one was saved (else builders go nearest-first)
+    const bo = path.resolve(process.cwd(), "policies/build_order.json");
+    if (fs.existsSync(bo)) {
+      const saved = JSON.parse(fs.readFileSync(bo, "utf8"));
+      const order = (saved.order ?? []).map((o: { type: string; x: number; y: number }) => `${o.type}@${o.x},${o.y}`);
+      if (order.length) run.buildOrder.pool = [{ order, sum: saved.meanReward ?? 0, n: 1 }];
+    }
     run.env.reset(ENDGAME);
+    run.env.world.buildOrder = run.buildOrder.choose(run.env.world, false);
     return run;
   }
 

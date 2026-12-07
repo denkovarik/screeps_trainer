@@ -40,6 +40,9 @@ export class BuildOrderEvolver {
   /** Pick the order for an episode starting in this world (and remember it for score()). */
   choose(world: World, explore: boolean): string[] | undefined {
     const keys = BuildOrderEvolver.keysOf(world);
+    // replay (no exploring): the best order as saved; entries for sites that aren't there are skipped by
+    // orderedSite, sites it doesn't list go nearest-first -- an export redone after training still works
+    if (!explore) { this.current = null; return this.best()?.order; }
     if (keys.length < 2) { this.current = null; return undefined; }
     const sig = keys.join("|");
     if (sig !== this.keysSig) {           // different set of sites: keep only orders over these keys
@@ -47,7 +50,6 @@ export class BuildOrderEvolver {
       this.pool = this.pool.filter(e => e.order.slice().sort().join("|") === sig);
     }
     const lead = this.best();
-    if (!explore) { this.current = null; return lead?.order; }
     let order: string[];
     const fresh = this.pool.length < Math.min(6, factorial(keys.length));
     const r = Math.random();
