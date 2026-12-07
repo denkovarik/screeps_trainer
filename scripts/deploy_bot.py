@@ -18,8 +18,7 @@ Steps:
   5. VIEW      test only: Screeps-Agent's live room viewer (localhost:8787) opens as a browser tab
 
 Server and login come from ../Screeps-Agent/.env.<profile> (test -> dev, prod -> official).
-Note: the test server still holds the old W3N4 setup; loading a room export (W29S44) onto it isn't
-built yet.
+Put our room on the test server first: python3 scripts/load_room_to_test.py rooms/W29S44.live.json
 """
 import argparse
 import json
@@ -139,14 +138,23 @@ def open_live_view(cfg):
         os.makedirs(os.path.join(TRAINER, "logs"), exist_ok=True)
         log = open(os.path.join(TRAINER, "logs", "live_view.log"), "a")
         subprocess.Popen([sys.executable, "scripts/room_live_server.py", str(VIEW_PORT)], cwd=AGENT,
-                         env={**os.environ, "SCREEPS_PROFILE": PROFILES["test"]}, stdout=log, stderr=log,
+                         env={**os.environ, "SCREEPS_PROFILE": PROFILES["test"], "SCREEPS_ROOM": test_room(cfg)},
+                         stdout=log, stderr=log,
                          start_new_session=True)
         for _ in range(20):
             if server_up_plain(url):
                 break
             time.sleep(0.5)
     subprocess.run([sys.executable, "scripts/open_viewer_tabs.py", url], cwd=AGENT, capture_output=True)
-    print(f"5. live view of room {cfg.room} on the test server: {url}")
+    print(f"5. live view of room {test_room(cfg)} on the test server: {url}")
+
+
+def test_room(cfg):
+    """The room load_room_to_test.py put on the test server (else the profile's room)."""
+    try:
+        return open(os.path.join(TRAINER, "logs", "test_room")).read().strip() or cfg.room
+    except OSError:
+        return cfg.room
 
 
 def server_up_plain(url):
