@@ -6,7 +6,7 @@
 // part of what a policy should have to learn).
 import type { CreepIntent, SimCreep } from "../shared.js";
 import { idx, stepToward, weightedField } from "./path.js";
-import { BUILD_RANGE, UPGRADE_RANGE, moveCostGrid, type World } from "./world.js";
+import { BUILD_RANGE, UPGRADE_RANGE, moveCostGrid, repairTargets, type World } from "./world.js";
 import { orderedSite } from "../rl/buildorder.js";
 
 export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance";
@@ -646,6 +646,18 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
     case "build": {
       creep.state = "building";
       const open = world.constructionSites.filter(st => st.progress < st.cost);
+      // build or repair (user, 2026-12-06): something about to be lost (below REPAIR_FIRST) is repaired first;
+      // then sites; with no site, repair what's below REPAIR_BELOW. Worst first, nearest among equals.
+      const fix = repairTargets(world, true);
+      const fixLater = open.length === 0 ? repairTargets(world, false) : [];
+      const repair = fix.length ? fix : fixLater;
+      if (repair.length && creep.store > 0) {
+        const worst = Math.min(...repair.map(r => r.frac));
+        const t = nearest(world, creep, repair.filter(r => r.frac <= worst + 0.05)) ?? repair[0];
+        creep.targetId = t.id;
+        if (chebyshev(creep.x, creep.y, t.x, t.y) <= BUILD_RANGE) return { type: "repair", structureId: t.id };
+        return moveToward(world, creep, { id: t.id, x: t.x, y: t.y });
+      }
       if (open.length === 0 || creep.store === 0) { creep.targetId = "none"; return { type: "idle" }; }
       const site = orderedSite(open, world.buildOrder) ?? nearest(world, creep, open) ?? open[0];
       creep.targetId = site.id;

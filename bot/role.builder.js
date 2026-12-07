@@ -18,9 +18,10 @@ module.exports.run = function (creep) {
     else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) creep.memory.filling = false;
     if (creep.memory.filling === undefined) creep.memory.filling = used === 0;
 
-    // Fill from whatever's closest: container, storage, or a source.
+    // Fill from whatever's closest: container, storage, or a source. Working: something about to decay away
+    // is repaired first (lib.doUrgentRepair), otherwise build.
     if (creep.memory.filling) lib.macros.refuel(creep);
-    else lib.macros.build(creep);
+    else if (!lib.doUrgentRepair(creep)) lib.macros.build(creep);
     return;
   }
 

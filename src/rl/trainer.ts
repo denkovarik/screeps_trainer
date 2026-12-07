@@ -19,7 +19,7 @@ import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BuildOrderEvolver } from "./buildorder.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
-import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots, TOWER_STAGE } from "../sim/world.js";
+import { setContainerDecay, setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots, TOWER_STAGE } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
 
 // A placement is judged by the wealth-throughput window it created (from
@@ -260,6 +260,8 @@ export class TrainingRun {
             // training with them taught habits for containers the real room won't have. Only the sites you
             // placed (from the export) exist now. PLACE_REPLAY=1 brings back the full learned-layout replay.
             setUnifiedSlots(process.env.PLACE_REPLAY === "1" && known.length ? Math.min(6, known.length) : 0);
+            // structures decay like the real game (containers, roads, ramparts) and builders repair them
+            setContainerDecay(true);
             setContainerTarget(0);
             setTowerTarget(0);
             setContainerPlacementMode("site");

@@ -14,6 +14,7 @@
 //      to the harvester table).
 //   3. Transporters, harvesters, upgraders up to their ADAPTIVE quotas.
 // Replacement is automatic: TTL deaths drop the counts, the quotas refill.
+import { repairTargets } from "../sim/world.js";
 import type { BodySpec, CreepRole, SimCreep } from "../shared.js";
 import { balanceError, buffers, primarySinkFree } from "../sim/macros.js";
 import { BODY_MENU, bodyCostOf, type World } from "../sim/world.js";
@@ -233,7 +234,9 @@ export function scriptedBuilderAction(
   harvester: QLearner,
   filling: Map<string, boolean>,
 ): number {
-  const anyOpen = env.world.constructionSites.some(st => st.progress < st.cost);
+  // work = a site to build or something to repair (builders keep their fill/work cycle for both)
+  const anyOpen = env.world.constructionSites.some(st => st.progress < st.cost)
+    || repairTargets(env.world, false).length > 0;
   if (anyOpen) {
     if (creep.store === 0) filling.set(creep.id, true);
     else if (creep.store >= creep.storeCapacity) filling.set(creep.id, false);

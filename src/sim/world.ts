@@ -13,6 +13,20 @@ export const SOURCE_REGEN_TICKS = 300;
 export const UPGRADE_PER_TICK = 1;   // energy -> controller progress, per WORK part
 export const UPGRADE_RANGE = 3;
 export const BUILD_POWER = 5;        // energy -> site progress per WORK part per tick
+// Repair and decay (the real rules; user, 2026-12-06: "does the trainer model how structures get damaged over
+// time and need to be repaired"): 100 hits per WORK per tick for 1 energy per 100 hits; roads lose 100 hits
+// every 1000 ticks (x5 on swamp, where they also have x5 hits). Decay takes the structure's value out of the
+// colony's wealth and repair puts it back, so the reward sees both.
+export const REPAIR_POWER = 100;
+export const REPAIR_HITS_PER_ENERGY = 100;
+export const ROAD_HITS = 5000;
+export const ROAD_DECAY = 100;
+export const ROAD_DECAY_TIME = 1000;
+// Builders: a decaying structure below REPAIR_FIRST of its hits is repaired BEFORE building (it would be lost);
+// with nothing to build, anything below REPAIR_BELOW (the bot's 80%). Same rule in bot/lib.js.
+export const REPAIR_FIRST = 0.25;
+export const REPAIR_BELOW = 0.8;
+export const DECAYING_TYPES = new Set(["road", "container"]);
 export const BUILD_RANGE = 3;
 export const CREEP_LIFESPAN = 1500;  // ticks; the real game's creep TTL
 export const SPAWN_TICKS_PER_PART = 3;
@@ -63,6 +77,30 @@ export function siteCost(world: World, type: string, x: number, y: number): numb
   const base = BUILD_COSTS[type] ?? 0;
   if (type === "road" && world.terrain[idx(x, y)] === SWAMP) return base * 5;
   return base;
+}
+
+export function roadHitsMax(world: World, x: number, y: number): number {
+  return world.terrain[idx(x, y)] === SWAMP ? ROAD_HITS * 5 : ROAD_HITS;
+}
+
+/** Energy of the structure's build cost per hit point: what a hit lost to decay costs, and what repair restores. */
+export function structureValuePerHit(world: World, st: { id: string; type: string; x: number; y: number }): number {
+  const hp = world.structureHits.get(st.id);
+  if (!hp || hp.hitsMax <= 0) return 0;
+  return siteCost(world, st.type, st.x, st.y) / hp.hitsMax;
+}
+
+/** What a builder should repair: below REPAIR_FIRST (urgent=true) or below REPAIR_BELOW; nearest-worst first. */
+export function repairTargets(world: World, urgent: boolean): { id: string; x: number; y: number; frac: number }[] {
+  const out: { id: string; x: number; y: number; frac: number }[] = [];
+  for (const st of world.room.structures) {
+    if (!DECAYING_TYPES.has(st.type)) continue;
+    const hp = world.structureHits.get(st.id);
+    if (!hp || hp.hits >= hp.hitsMax) continue;
+    const frac = hp.hits / hp.hitsMax;
+    if (frac < (urgent ? REPAIR_FIRST : REPAIR_BELOW)) out.push({ id: st.id, x: st.x, y: st.y, frac });
+  }
+  return out;
 }
 
 
@@ -162,6 +200,8 @@ export type World = {
   buildOrder?: string[];
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
+  energyRepaired?: number; // energy builders spent on repair this episode
+  roadsLost?: number;      // roads that decayed away
   // This episode's sequential structure placements (containers, tower),
   // each with its learning stage, the tick, and colony wealth at placement
   // time -- so each stage's fitness is the window IT created.
@@ -489,6 +529,10 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
   // room, 250k hits max); the snapshot carries their current hits, so a
   // half-dead live container is half-dead here too. Towers repair them.
   for (const st of room.structures) {
+    if (st.type === "road") {
+      const max = roadHitsMax(world, st.x, st.y);
+      world.structureHits.set(st.id, { hits: st.hits > 0 ? Math.min(st.hits, max) : max, hitsMax: max });
+    }
     if (st.type === "container") {
       world.structureHits.set(st.id, { hits: st.hits > 0 ? Math.min(st.hits, CONTAINER_HITS) : CONTAINER_HITS, hitsMax: CONTAINER_HITS });
     }
@@ -1177,9 +1221,29 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
           if (site.type === "container") {
             world.structureHits.set(`built-${site.id}`, { hits: CONTAINER_HITS, hitsMax: CONTAINER_HITS });
           }
+          if (site.type === "road") {
+            const max = roadHitsMax(world, site.x, site.y);
+            world.structureHits.set(`built-${site.id}`, { hits: max, hitsMax: max });
+          }
           world.builtValue += site.cost;
           world.constructionSites = world.constructionSites.filter(st => st.id !== site.id);
         }
+        break;
+      }
+      case "repair": {
+        const hp = world.structureHits.get(intent.structureId);
+        const pos = world.room.structures.find(s2 => s2.id === intent.structureId);
+        if (!hp || !pos || hp.hits >= hp.hitsMax) break;
+        if (chebyshev(creep.x, creep.y, pos.x, pos.y) > BUILD_RANGE) break;
+        const hits = Math.min(REPAIR_POWER * creep.body.work, hp.hitsMax - hp.hits, creep.store * REPAIR_HITS_PER_ENERGY);
+        if (hits <= 0) break;
+        const energy = Math.ceil(hits / REPAIR_HITS_PER_ENERGY);
+        hp.hits += hits;
+        creep.store -= energy;
+        const value = structureValuePerHit(world, pos) * hits;      // the share of the structure's cost restored
+        world.builtValue += value;
+        world.energyRepaired = (world.energyRepaired ?? 0) + energy;
+        creep.deliveredBy.construction = (creep.deliveredBy.construction ?? 0) + value;
         break;
       }
       case "transfer": {
@@ -1350,6 +1414,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       const hp = world.structureHits.get(st.id);
       if (!hp) continue;
       hp.hits -= CONTAINER_DECAY;
+      world.builtValue -= structureValuePerHit(world, st) * Math.min(CONTAINER_DECAY, CONTAINER_DECAY + hp.hits);
       if (hp.hits > 0) continue;
       const se = world.structureEnergy.get(st.id);
       if (se && se.energy > 0) world.dropped.push({ id: `drop-${++world.dropSeq}`, x: st.x, y: st.y, amount: se.energy });
@@ -1357,6 +1422,22 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       world.structureHits.delete(st.id);
       world.room.structures = world.room.structures.filter(s2 => s2 !== st);
       world.containersLost++;
+    }
+  }
+
+  // roads decay (100 hits per 1000 ticks, x5 on swamp); one at 0 is gone and walking there is slow again
+  if (containerDecayEnabled && world.tick % ROAD_DECAY_TIME === 0) {
+    for (const st of [...world.room.structures]) {
+      if (st.type !== "road") continue;
+      const hp = world.structureHits.get(st.id);
+      if (!hp) continue;
+      const dec = ROAD_DECAY * (hp.hitsMax / ROAD_HITS);
+      world.builtValue -= structureValuePerHit(world, st) * Math.min(dec, hp.hits);
+      hp.hits -= dec;
+      if (hp.hits > 0) continue;
+      world.structureHits.delete(st.id);
+      world.room.structures = world.room.structures.filter(s2 => s2 !== st);
+      world.roadsLost = (world.roadsLost ?? 0) + 1;
     }
   }
 

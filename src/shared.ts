@@ -82,6 +82,7 @@ export type CreepIntent =
   | { type: "withdraw"; structureId: string } // take energy OUT of a structure
   | { type: "pickup"; pileId: string } // scoop dropped energy, range 1
   | { type: "build"; siteId: string } // range 3, 5 energy -> 5 progress per WORK
+  | { type: "repair"; structureId: string } // range 3, 100 hits per WORK per tick, 1 energy per 100 hits
   | { type: "upgrade" } // controller, range 3, 1 energy -> 1 progress per WORK
   | { type: "idle" };
 

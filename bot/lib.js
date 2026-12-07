@@ -255,6 +255,26 @@ function doRepair(creep) {
   if (creep.repair(t) === ERR_NOT_IN_RANGE) smartMove(creep, t);
 }
 
+// Build or repair (same rule as the trainer, src/sim/world.ts REPAIR_FIRST): a road or container below 25%
+// would be lost to decay, so it's repaired BEFORE building; the worst one first.
+var REPAIR_FIRST = 0.25;
+function urgentRepairs(room) {
+  return room.find(FIND_STRUCTURES, { filter: function (s) {
+    return (s.structureType === STRUCTURE_ROAD || s.structureType === STRUCTURE_CONTAINER) &&
+      s.hits < s.hitsMax * REPAIR_FIRST;
+  } });
+}
+
+function doUrgentRepair(creep) {
+  var list = urgentRepairs(creep.room);
+  if (!list.length) return false;
+  list.sort(function (a, b) { return a.hits / a.hitsMax - b.hits / b.hitsMax; });
+  var t = list[0];
+  creep.say('🔧 urgent');
+  if (creep.repair(t) === ERR_NOT_IN_RANGE) smartMove(creep, t);
+  return true;
+}
+
 function repairNeeded(room) {
   return room.find(FIND_STRUCTURES, { filter: function (s) {
     return s.hits && s.hits < s.hitsMax * 0.8 && s.structureType !== STRUCTURE_WALL;
@@ -627,6 +647,8 @@ module.exports = {
   storedAvail: storedAvail,
   siteExists: siteExists,
   repairNeeded: repairNeeded,
+  urgentRepairs: urgentRepairs,
+  doUrgentRepair: doUrgentRepair,
   primarySinkFree: primarySinkFree,
   buffersHaveEnergy: buffersHaveEnergy,
   buffersUnbalanced: buffersUnbalanced,
