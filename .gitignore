@@ -31,3 +31,4 @@ bot/bodies.js
 logs/
 logs_*.log
 rooms/*.live.*.json
+runs/
