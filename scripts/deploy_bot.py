@@ -5,6 +5,8 @@ Usage:
     python3 scripts/deploy_bot.py test            # private test server (starts it if it's down)
     python3 scripts/deploy_bot.py prod --yes      # the official server (live room): needs --yes
     python3 scripts/deploy_bot.py test --skip-codegen   # upload bot/ as it is
+    python3 scripts/deploy_bot.py test --restore        # undo: put back the code from before the last deploy
+    python3 scripts/deploy_bot.py prod --yes --restore  # undo on prod
 
 Pipeline (README): dev (this trainer) -> test (private server, ../screeps-docker) -> prod (official).
 Steps:
@@ -71,13 +73,46 @@ def start_test_server(url):
     sys.exit(f"the test server didn't answer at {url} within 3 minutes; check `docker logs screeps`")
 
 
+def restore(args):
+    """Upload a backup folder (logs/deploys/<time>-<target>/) back to the target: the undo of a deploy."""
+    if args.target == "prod" and not args.yes:
+        sys.exit("prod is the live room: add --yes to restore there")
+    root = os.path.join(TRAINER, "logs", "deploys")
+    if args.restore == "latest":
+        mine = sorted(d for d in os.listdir(root) if d.endswith("-" + args.target)) if os.path.isdir(root) else []
+        if not mine:
+            sys.exit(f"no backups for {args.target} in {os.path.relpath(root)}")
+        folder = os.path.join(root, mine[-1])
+    else:
+        folder = args.restore if os.path.isabs(args.restore) else os.path.join(TRAINER, args.restore)
+    modules = {}
+    for fn in sorted(os.listdir(folder)):
+        if fn.endswith(".js"):
+            with open(os.path.join(folder, fn)) as f:
+                modules[fn[:-3]] = f.read()
+    if not modules:
+        sys.exit(f"no .js modules in {folder}")
+    cfg = load_config(PROFILES[args.target])
+    api = ScreepsAPI(cfg)
+    resp = api.post("/api/user/code", {"branch": "default", "modules": modules}, auth=True)
+    if not resp.get("ok"):
+        sys.exit(f"restore failed: {resp}")
+    print(f"restored {len(modules)} modules from {os.path.relpath(folder)} to {args.target} ({cfg.server})")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Regenerate bot/ from the trained policies and upload it.")
     ap.add_argument("target", choices=["test", "prod"])
     ap.add_argument("--yes", action="store_true", help="required for prod (the live room)")
     ap.add_argument("--skip-codegen", action="store_true", help="upload bot/ as it is")
     ap.add_argument("--no-view", action="store_true", help="test: don't open the live room view")
+    ap.add_argument("--restore", nargs="?", const="latest", metavar="BACKUP",
+                    help="put back the code from before a deploy: a logs/deploys/ folder, or the latest for this target")
     args = ap.parse_args()
+
+    if args.restore:
+        restore(args)
+        return
 
     if args.target == "prod" and not args.yes:
         sys.exit("prod is the live room: add --yes to deploy there (test it on `test` first)")
