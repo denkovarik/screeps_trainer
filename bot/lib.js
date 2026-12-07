@@ -93,6 +93,26 @@ function findByOrder(creep, order, wantFree) {
 // few ticks (fatigue pauses don't count), recompute a fresh path that
 // routes AROUND creeps instead of bumping the cached one; if still wedged,
 // forget targets so the role re-decides from scratch.
+function edgesBlocked(roomName, costs) {
+  for (var k = 0; k < 50; k++) {
+    costs.set(k, 0, 255); costs.set(k, 49, 255); costs.set(0, k, 255); costs.set(49, k, 255);
+  }
+  return costs;
+}
+
+// A creep that ended up in another room anyway (an old path, a push): walk back home before anything else.
+// Home = the room it was spawned in (memory.home), else the first spawn's room. Returns true while away.
+function returnHome(creep) {
+  var m = creep.memory;
+  if (!m.home) {
+    var sp = Game.spawns[Object.keys(Game.spawns)[0]];
+    m.home = sp ? sp.room.name : creep.room.name;
+  }
+  if (creep.room.name === m.home) return false;
+  creep.moveTo(new RoomPosition(25, 25, m.home), { reusePath: 20, range: 20 });
+  return true;
+}
+
 function smartMove(creep, target) {
   var m = creep.memory;
   if (creep.fatigue === 0) {
@@ -102,9 +122,11 @@ function smartMove(creep, target) {
   m._px = creep.pos.x;
   m._py = creep.pos.y;
 
-  var opts = { reusePath: 10 };
+  // stay in this room: edge tiles are exits (a step onto one = the next room), so paths never use them
+  // (the trainer treats them as wall too: creeps were dodging along the edge and ending up next door)
+  var opts = { reusePath: 10, maxRooms: 1, costCallback: edgesBlocked };
   if ((m._stuck || 0) >= 3) {
-    opts = { reusePath: 0, ignoreCreeps: false }; // fresh path, around creeps
+    opts = { reusePath: 0, ignoreCreeps: false, maxRooms: 1, costCallback: edgesBlocked }; // fresh path, around creeps
   }
   if ((m._stuck || 0) >= 6) {
     delete m.srcId;        // drop the committed source
@@ -641,6 +663,7 @@ function drawTravelPath(creep) {
 
 module.exports = {
   runWithPolicy: runWithPolicy,
+  returnHome: returnHome,
   drawTravelPath: drawTravelPath,
   parkIdle: parkIdle,
   sinkFree: sinkFree,

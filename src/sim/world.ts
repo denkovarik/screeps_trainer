@@ -339,6 +339,12 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
   }
   for (const src of room.sources) nav[idx(src.x, src.y)] = 1;
   nav[idx(room.controller.x, room.controller.y)] = 1;
+  // The room's edge tiles are EXITS in the real game: stepping on one moves the creep into the next room
+  // (Dennis, 2026-12-07: upgraders dodged each other along the top edge of the corridor and ended up lost next
+  // door). The sim has no next room, so it treats the edge as wall and creeps learn routes that stay inside.
+  for (let k = 0; k < 50; k++) {
+    nav[idx(k, 0)] = 1; nav[idx(k, 49)] = 1; nav[idx(0, k)] = 1; nav[idx(49, k)] = 1;
+  }
 
   // Synthetic base growth: place requested extensions/container/storage on a
   // ring around the spawn (distance 2-4; the d=1 ring stays clear so creep

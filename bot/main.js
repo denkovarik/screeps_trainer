@@ -32,6 +32,7 @@ module.exports.loop = function () {
   }
   for (var c in Game.creeps) {
     var creep = Game.creeps[c];
+    if (lib.returnHome(creep)) continue;     // wandered into the next room: walk back first
     var role = creep.memory.role || 'harvester';
     (roles[role] || roles.harvester).run(creep);
     // Courtesy pass: a creep that's been standing still steps aside when a
