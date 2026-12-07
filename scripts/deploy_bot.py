@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Deploy the trained bot: regenerate bot/ from policies/, then upload it to a server.
+
+Usage:
+    python3 scripts/deploy_bot.py test            # private test server (starts it if it's down)
+    python3 scripts/deploy_bot.py prod --yes      # the official server (live room): needs --yes
+    python3 scripts/deploy_bot.py test --skip-codegen   # upload bot/ as it is
+
+Pipeline (README): dev (this trainer) -> test (private server, ../screeps-docker) -> prod (official).
+Steps:
+  1. CODEGEN   npx tsx src/rl/codegen.ts: the saved tables (policies/*_q.json, the BEST ones the trainer
+               kept) become bot/q.*.js
+  2. SERVER    test only: if localhost:21025 doesn't answer, `docker compose up -d` in ../screeps-docker
+               and wait for it
+  3. BACKUP    the code currently on the server goes to logs/deploys/<time>-<target>/ first, because an
+               upload REPLACES every module there
+  4. UPLOAD    every bot/*.js to branch "default" via /api/user/code
+
+Server and login come from ../Screeps-Agent/.env.<profile> (test -> dev, prod -> official).
+Note: the test server still holds the old W3N4 setup; loading a room export (W29S44) onto it isn't
+built yet.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+import _bootstrap  # noqa: F401  (repo root importable, cwd = repo root)
+
+from screeps_agent.env.config import Config
+from screeps_agent.env.api import ScreepsAPI
+
+TRAINER = os.getcwd()
+AGENT = os.path.join(os.path.dirname(TRAINER), "Screeps-Agent")
+DOCKER = os.path.join(os.path.dirname(TRAINER), "screeps-docker")
+PROFILES = {"test": "dev", "prod": "official"}
+
+
+def load_config(profile):
+    """Config from Screeps-Agent's .env.<profile> (where the logins live)."""
+    here = os.getcwd()
+    try:
+        os.chdir(AGENT)
+        return Config.from_env(profile)
+    finally:
+        os.chdir(here)
+
+
+def server_up(url):
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/version", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def start_test_server(url):
+    if server_up(url):
+        print(f"test server is up at {url}")
+        return
+    print(f"test server is down: starting it (docker compose up -d in {DOCKER})")
+    subprocess.run(["docker", "compose", "up", "-d"], cwd=DOCKER, check=True)
+    for i in range(90):
+        if server_up(url):
+            print(f"test server is up at {url} (after {2 * i} s)")
+            return
+        time.sleep(2)
+    sys.exit(f"the test server didn't answer at {url} within 3 minutes; check `docker logs screeps`")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Regenerate bot/ from the trained policies and upload it.")
+    ap.add_argument("target", choices=["test", "prod"])
+    ap.add_argument("--yes", action="store_true", help="required for prod (the live room)")
+    ap.add_argument("--skip-codegen", action="store_true", help="upload bot/ as it is")
+    args = ap.parse_args()
+
+    if args.target == "prod" and not args.yes:
+        sys.exit("prod is the live room: add --yes to deploy there (test it on `test` first)")
+
+    cfg = load_config(PROFILES[args.target])
+    if not cfg.has_credentials:
+        sys.exit(f"no login for {args.target}: set SCREEPS_USER/SCREEPS_PASS or SCREEPS_TOKEN in "
+                 f"{AGENT}/.env.{PROFILES[args.target]}")
+
+    if not args.skip_codegen:
+        print("1. codegen: policies/*_q.json -> bot/q.*.js")
+        subprocess.run(["npx", "tsx", "src/rl/codegen.ts"], check=True)
+
+    if args.target == "test":
+        print("2. server")
+        start_test_server(cfg.server)
+
+    botdir = os.path.join(TRAINER, "bot")
+    modules = {}
+    for fn in sorted(os.listdir(botdir)):
+        if fn.endswith(".js") and not fn.startswith("."):
+            with open(os.path.join(botdir, fn)) as f:
+                modules[fn[:-3]] = f.read()
+    if "main" not in modules:
+        sys.exit(f"no bot/main.js in {botdir}")
+
+    api = ScreepsAPI(cfg)
+    print("3. backup of the code on the server")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = os.path.join(TRAINER, "logs", "deploys", f"{stamp}-{args.target}")
+    try:
+        old = api.get("/api/user/code", {"branch": "default"}, auth=True).get("modules") or {}
+        os.makedirs(backup, exist_ok=True)
+        for name, code in old.items():
+            with open(os.path.join(backup, f"{name}.js"), "w") as f:
+                f.write(code if isinstance(code, str) else json.dumps(code))
+        print(f"   {len(old)} modules saved to {os.path.relpath(backup)}")
+    except Exception as e:
+        print(f"   couldn't read the current code ({e}); uploading anyway")
+
+    print(f"4. upload {len(modules)} modules to {cfg.server} ({args.target})")
+    resp = api.post("/api/user/code", {"branch": "default", "modules": modules}, auth=True)
+    if not resp.get("ok"):
+        sys.exit(f"upload failed: {resp}")
+    print(f"deployed {len(modules)} modules ({sum(map(len, modules.values()))} bytes) to {args.target}: "
+          f"{cfg.server}" + (f" {cfg.shard}" if cfg.shard else ""))
+
+
+if __name__ == "__main__":
+    main()
