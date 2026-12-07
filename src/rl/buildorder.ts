@@ -19,9 +19,13 @@ export class BuildOrderEvolver {
   private current: OrderElite | null = null;
   private keysSig = "";
 
-  /** The open sites of this world, as keys (sorted). */
+  /** The open sites YOU placed (they came in with the room export), as keys (sorted). The sim's own learned
+   *  placements (container/tower slots it drops as sites) are left out: the real bot never places them, so an
+   *  order over them can't be followed in the game (they showed up as 5 containers, 2026-12-06). They still
+   *  get built, nearest-first, after the ordered ones. */
   static keysOf(world: World): string[] {
-    return world.constructionSites.filter(s => s.progress < s.cost).map(siteKey).sort();
+    return world.constructionSites.filter(s => s.progress < s.cost && s.id.startsWith("site-live-"))
+      .map(siteKey).sort();
   }
 
   private mean(e: OrderElite) { return e.n ? e.sum / e.n : -Infinity; }
