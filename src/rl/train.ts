@@ -105,7 +105,8 @@ function gateScore(): number {
 
 // the test lap (current tables, no exploration); the best copy is what gets saved at the end
 run.onBestCheck = (ep, t) =>
-  console.log(`      test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}`);
+  console.log(`      test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}` +
+              `\n      build order so far: ${run.buildOrder.describe()}`);
 run.onEpisodeEnd = (s) => {
   if (s.episode % 10 === 0 || s.episode === 1) {
     console.log(

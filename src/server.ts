@@ -86,7 +86,8 @@ if (run) {
   };
   // the test lap (current tables, no exploration); the best copy is what gets saved at the end
   if (run instanceof TrainingRun) run.onBestCheck = (ep, t) =>
-    console.log(`    test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}`);
+    console.log(`    test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}` +
+                `\n    build order so far: ${run.buildOrder.describe()}`);
 }
 let policySaved = !trainMode; // only a live TRAINING run saves at the end
 
@@ -215,6 +216,7 @@ setInterval(() => {
         const saved = (run as TrainingRun).saveBestPolicies(path.resolve(process.cwd(), "policies"));
         console.log(`training finished -> greedy showcase; saved the BEST policies ` +
                     `(episode ${saved.episode}, test score ${saved.score}) for all four roles in policies/`);
+        console.log(`build order learned: ${(run as TrainingRun).buildOrder.describe()} -> policies/build_order.json`);
       }
       console.log(run.policyTable());
     }

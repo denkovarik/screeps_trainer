@@ -40,6 +40,7 @@ function writeBodies(quiet: boolean): void {
 
 export function writeTables(quiet = false): void {
   writeBodies(quiet);
+  writeBuildOrder(quiet);
   for (const [policyFile, moduleFile] of POLICIES) {
     const src = path.resolve(process.cwd(), policyFile);
     if (!fs.existsSync(src)) continue;
@@ -54,4 +55,16 @@ export function writeTables(quiet = false): void {
     fs.writeFileSync(out, code);
     if (!quiet) console.log(`table written: ${moduleFile} (${values.length} values)`);
   }
+}
+
+// The learned build order (policies/build_order.json, saved by the trainer) -> bot/buildorder.js: a list of
+// {type, x, y}; builders take the first open site in it, anything else nearest-first. No file = nearest-first.
+function writeBuildOrder(quiet = false): void {
+  const src = path.resolve(process.cwd(), "policies/build_order.json");
+  const out = path.resolve(process.cwd(), "bot/buildorder.js");
+  const order = fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).order ?? [] : [];
+  fs.writeFileSync(out, `// AUTO-GENERATED from policies/build_order.json — do not hand-edit.\n` +
+    `// The learned build order: builders take the first open site in this list, others nearest-first.\n` +
+    `module.exports = ${JSON.stringify(order)};\n`);
+  if (!quiet) console.log(`build order written: bot/buildorder.js (${order.map((o: any) => `${o.type}@${o.x},${o.y}`).join(" > ") || "nearest-first"})`);
 }

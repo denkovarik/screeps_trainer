@@ -7,6 +7,7 @@
 import type { CreepIntent, SimCreep } from "../shared.js";
 import { idx, stepToward, weightedField } from "./path.js";
 import { BUILD_RANGE, UPGRADE_RANGE, moveCostGrid, type World } from "./world.js";
+import { orderedSite } from "../rl/buildorder.js";
 
 export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance";
 
@@ -646,7 +647,7 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
       creep.state = "building";
       const open = world.constructionSites.filter(st => st.progress < st.cost);
       if (open.length === 0 || creep.store === 0) { creep.targetId = "none"; return { type: "idle" }; }
-      const site = nearest(world, creep, open) ?? open[0];
+      const site = orderedSite(open, world.buildOrder) ?? nearest(world, creep, open) ?? open[0];
       creep.targetId = site.id;
       if (chebyshev(creep.x, creep.y, site.x, site.y) <= BUILD_RANGE) return { type: "build", siteId: site.id };
       return moveToward(world, creep, { id: site.id, x: site.x, y: site.y });

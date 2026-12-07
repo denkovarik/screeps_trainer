@@ -158,6 +158,8 @@ export type World = {
   controllerProgress: number; // toward the NEXT level (real thresholds)
   // Active construction projects (builders work the nearest one).
   constructionSites: SimSite[];
+  // The learned build order (rl/buildorder.ts): site keys "type@x,y", first = build first. Unset = nearest.
+  buildOrder?: string[];
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
   // This episode's sequential structure placements (containers, tower),

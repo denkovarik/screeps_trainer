@@ -17,6 +17,7 @@ import { BodyEvolver } from "./evolve.js";
 import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
+import { BuildOrderEvolver } from "./buildorder.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
 import { setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots, TOWER_STAGE } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
@@ -606,15 +607,18 @@ export class TrainingRun {
       this.epReward = 0;
       this.options.clear();
       this.buildersFilling.clear();
+      if (exploring) this.buildOrder.score(this.lastEpisode?.reward ?? 0);
       const next = this.finished ? ENDGAME : this.scenario();
       // the test lap runs HERE, after the ended episode was fully scored (placements, deaths read the
       // world) and before the next one starts: every bestEvery episodes, and on the last one
       if (this.bestEvery > 0 && !this.solo && this.lastEpisode && this.lastEpisode.episode !== this.lastChecked &&
           (this.lastEpisode.episode % this.bestEvery === 0 || this.finished)) {
         this.lastChecked = this.lastEpisode.episode;
-        this.onBestCheck?.(this.lastEpisode.episode, this.checkBest());
+        const r = this.checkBest();             // always (an optional-call argument is skipped with no listener)
+        this.onBestCheck?.(this.lastEpisode.episode, r);
       }
       this.env.reset(next);
+      this.env.world.buildOrder = this.buildOrder.choose(this.env.world, !this.finished);
     }
   }
 
@@ -704,6 +708,8 @@ export class TrainingRun {
   // the best tables; a greedy test lap can. Every few episodes the CURRENT tables play a fixed lap
   // with no exploration; the best-scoring copy is kept and is what gets saved at the end.
   best: { score: number; episode: number; tables: string[] } | null = null;
+  // which construction site the builders do first, learned per episode (rl/buildorder.ts)
+  readonly buildOrder = new BuildOrderEvolver();
   bestEvery = 10;                 // test lap every N episodes (0 = never)
   private lastChecked = -1;
   onBestCheck: ((episode: number, r: { score: number; best: number; isBest: boolean }) => void) | null = null;
@@ -712,6 +718,7 @@ export class TrainingRun {
   greedyScore(ticks = 3000): number {
     const saveEpsilon = this.epsilon;
     this.env.reset(ENDGAME);          // the same setup as the end-of-training showcase (no flicker)
+    this.env.world.buildOrder = this.buildOrder.choose(this.env.world, false);   // the best order so far
     const filling = new Map<string, boolean>();
     let total = 0;
     for (let i = 0; i < ticks; i++) {
@@ -755,6 +762,10 @@ export class TrainingRun {
     const tables = this.best?.tables ?? [this.agent, this.upgrader, this.builder, this.transporter]
       .map(q => JSON.stringify(q.toJSON()));
     names.forEach((n, i) => fs.writeFileSync(path.join(dir, n), tables[i]));
+    const order = this.buildOrder.best();
+    if (order) fs.writeFileSync(path.join(dir, "build_order.json"), JSON.stringify({
+      order: order.order.map(k => { const m = k.match(/^(\w+)@(\d+),(\d+)$/)!; return { type: m[1], x: +m[2], y: +m[3] }; }),
+      meanReward: Math.round(order.sum / order.n), episodes: order.n }, null, 1));
     return { episode: this.best?.episode ?? null, score: this.best?.score ?? null };
   }
 

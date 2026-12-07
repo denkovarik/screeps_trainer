@@ -216,8 +216,23 @@ function doWithdraw(creep) {
   if (creep.withdraw(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
 }
 
+// The learned build order (buildorder.js, from the trainer): the first open site in it, else the nearest.
+var BUILD_ORDER = [];
+try { BUILD_ORDER = require('buildorder'); } catch (e) { BUILD_ORDER = []; }
+
+function pickSite(creep) {
+  for (var i = 0; i < BUILD_ORDER.length; i++) {
+    var o = BUILD_ORDER[i];
+    var here = creep.room.lookForAt(LOOK_CONSTRUCTION_SITES, o.x, o.y);
+    for (var j = 0; j < here.length; j++) {
+      if (here[j].structureType === o.type && here[j].my) return here[j];
+    }
+  }
+  return creep.pos.findClosestByPath(FIND_CONSTRUCTION_SITES);
+}
+
 function doBuild(creep) {
-  var site = creep.pos.findClosestByPath(FIND_CONSTRUCTION_SITES);
+  var site = pickSite(creep);
   if (!site) return;
   if (creep.build(site) === ERR_NOT_IN_RANGE) smartMove(creep, site);
 }
