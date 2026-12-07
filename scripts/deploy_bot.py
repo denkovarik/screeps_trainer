@@ -17,7 +17,7 @@ Steps:
   3. BACKUP    the code currently on the server goes to logs/deploys/<time>-<target>/ first, because an
                upload REPLACES every module there
   4. UPLOAD    every bot/*.js to branch "default" via /api/user/code
-  5. VIEW      test only: Screeps-Agent's live room viewer (localhost:8787) opens as a browser tab
+  5. VIEW      test only: Screeps-Agent's live room viewer (localhost:8770) opens as a browser tab
 
 Server and login come from ../Screeps-Agent/.env.<profile> (test -> dev, prod -> official).
 Put our room on the test server first: python3 scripts/load_room_to_test.py rooms/W29S44.live.json
@@ -163,7 +163,7 @@ def main():
         open_live_view(cfg)
 
 
-VIEW_PORT = 8787
+VIEW_PORT = 8770  # not 8787: that is the Algo-Trading-Stack NQ chart (it has priority; it also uses 8789, 8791, 8797)
 
 
 def open_live_view(cfg):
