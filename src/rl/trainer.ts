@@ -256,7 +256,10 @@ export class TrainingRun {
             // the sink wall's decay, and the horde tests the result.
             const known = Object.keys(this.placeEvolver.stages)
               .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
-            setUnifiedSlots(known.length ? Math.min(6, known.length) : 0);
+            // OFF unless PLACE_REPLAY=1 (Dennis, 2026-12-06): the deployed bot never places these sites, so
+            // training with them taught habits for containers the real room won't have. Only the sites you
+            // placed (from the export) exist now. PLACE_REPLAY=1 brings back the full learned-layout replay.
+            setUnifiedSlots(process.env.PLACE_REPLAY === "1" && known.length ? Math.min(6, known.length) : 0);
             setContainerTarget(0);
             setTowerTarget(0);
             setContainerPlacementMode("site");
