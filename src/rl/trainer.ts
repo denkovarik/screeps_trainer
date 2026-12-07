@@ -720,7 +720,9 @@ export class TrainingRun {
   onBestCheck: ((episode: number, r: { score: number; best: number; isBest: boolean }) => void) | null = null;
 
   /** One greedy lap on a fixed setup (spawn full, 1 creep, the governor hiring): the creeps' total reward. */
-  greedyScore(ticks = 3000): number {
+  // ticks: the full episode length by default (Dennis, 2026-12-07): a 3000-tick lap judged only the opening of a
+  // 25k-tick game, so the "best" was set at episode 40 and later, better long-game tables could never beat it
+  greedyScore(ticks = this.env.defaultTicks): number {
     const saveEpsilon = this.epsilon;
     this.env.reset(ENDGAME);          // the same setup as the end-of-training showcase (no flicker)
     this.env.world.buildOrder = this.buildOrder.choose(this.env.world, false);   // the best order so far
@@ -763,6 +765,15 @@ export class TrainingRun {
     return { score, best: this.best!.score, isBest };
   }
   autosaveDir: string | null = null;     // set by server.ts / train.ts: write the best here whenever it improves
+
+  /** Save the CURRENT tables (the end of the run) to dir, e.g. policies/final/: to compare with or deploy instead
+   *  of the best snapshot. */
+  saveFinalPolicies(dir: string): void {
+    fs.mkdirSync(dir, { recursive: true });
+    const names = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json"];
+    [this.agent, this.upgrader, this.builder, this.transporter]
+      .forEach((q, i) => fs.writeFileSync(path.join(dir, names[i]), JSON.stringify(q.toJSON())));
+  }
 
   /** Save the best tables seen (the current ones if none were tested): all four roles. */
   saveBestPolicies(dir: string): { episode: number | null; score: number | null } {

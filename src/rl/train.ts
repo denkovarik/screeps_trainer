@@ -208,6 +208,8 @@ if (solo) {
   console.log(`\npolicy saved: ${out}  (trained in ${secs.toFixed(1)}s; other policy files untouched)`);
 } else {
   const saved = run.saveBestPolicies(path.dirname(out));
+  run.saveFinalPolicies(path.join(path.dirname(out), "final"));
+  console.log("the final tables (end of the run) are in policies/final/");
   saveBodies();
   console.log(`\nBEST policies saved (episode ${saved.episode}, test score ${saved.score}): ` +
               `policies/{harvester,upgrader,builder,transporter}_q.json + bodies.json  (trained in ${secs.toFixed(1)}s)`);

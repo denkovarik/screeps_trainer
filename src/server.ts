@@ -218,6 +218,8 @@ setInterval(() => {
         console.log(`training finished -> greedy showcase; policy saved: ${out}`);
       } else {
         const saved = (run as TrainingRun).saveBestPolicies(path.resolve(process.cwd(), "policies"));
+        (run as TrainingRun).saveFinalPolicies(path.resolve(process.cwd(), "policies/final"));
+        console.log("the final tables (end of the run) are in policies/final/");
         console.log(`training finished -> greedy showcase; saved the BEST policies ` +
                     `(episode ${saved.episode}, test score ${saved.score}) for all four roles in policies/`);
         console.log(`build order learned: ${(run as TrainingRun).buildOrder.describe()} -> policies/build_order.json`);
