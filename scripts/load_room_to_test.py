@@ -2,15 +2,17 @@
 """Load a room export onto the private test server, so `test` runs on OUR room (not the old W3N4).
 
 Usage:
-    python3 scripts/load_room_to_test.py rooms/W29S44.live.json          # load it, move our account there
+    python3 scripts/load_room_to_test.py rooms/W29S44.live.json          # W29S44's layout into our test room
+    python3 scripts/load_room_to_test.py rooms/W29S44.live.json --into W3N4
     python3 scripts/load_room_to_test.py rooms/W29S44.live.json --dry-run  # print what it would do
     python3 scripts/load_room_to_test.py --restore logs/test_db_backups/db-<time>.json   # undo
 
 What it does (test server only, profile "dev" from ../Screeps-Agent/.env.dev):
   1. BACKUP   pauses the simulation, copies the world database (/screeps/db.json in the container) to
               logs/test_db_backups/ -- `--restore <file>` puts it back
-  2. ROOM     creates the room under the export's own name (map.generateRoom) if it doesn't exist, then
-              REPLACES its terrain with the export's and removes every generated object
+  2. ROOM     picks a room ON the test map (the one our account owns, or --into): a room off the map
+              crashes every player's code in the engine. REPLACES its terrain with the export's and
+              removes every object in it
   3. OBJECTS  puts in the export's sources (with their energy), controller (owned by us, the export's
               level and progress), structures (walls, spawn with its energy, extensions, ...),
               construction sites and our creeps (bodies, carry, time to live, role in Memory)
@@ -98,6 +100,7 @@ def restore(container, path):
 def main():
     ap = argparse.ArgumentParser(description="Load a room export onto the private test server.")
     ap.add_argument("export", nargs="?", help="a room export, e.g. rooms/W29S44.live.json")
+    ap.add_argument("--into", help="the test-server room to load it into (default: the room our account owns there)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--restore", metavar="BACKUP", help="put a backed-up database back")
     args = ap.parse_args()
@@ -110,7 +113,7 @@ def main():
     if not args.export:
         ap.error("give a room export, e.g. rooms/W29S44.live.json")
     exp = json.load(open(args.export))
-    room = exp["roomName"]
+    room = args.into
     state = exp.get("state") or {}
     api = ScreepsAPI(cfg)
     L = Loader(api, args.dry_run)
@@ -120,18 +123,25 @@ def main():
         sys.exit(f"no user {cfg.user!r} on the test server")
     uid = users[0]["_id"]
     gt = int(api.cli_json("storage.env.get(storage.env.keys.GAMETIME)"))
-    print(f"test server {cfg.server}, account {cfg.user}, game time {gt}; loading {room} from {args.export}")
+    # The layout goes INTO a room on the test map: a room off the map (W29S44 on a W0-W10/N0-N10 world) crashes
+    # every player's code in the engine's WorldMapGrid (2026-12-06). The bot doesn't care about the room's name.
+    room = room or cfg.room                        # the test profile's room (W3N4), on the map
+    if not api.cli_json("storage.db.rooms.find({_id:'%s'})" % room):
+        sys.exit(f"{room} isn't a room on the test map; pick one with --into (e.g. --into W3N4)")
+    print(f"test server {cfg.server}, account {cfg.user}, game time {gt}; loading {exp['roomName']}'s layout "
+          f"into {room} from {args.export}")
 
+    map_changed = False
     if not args.dry_run:
         bk = backup(api, container)
     try:
         # 2. the room
-        exists = api.cli_json("storage.db.rooms.find({_id:'%s'})" % room)
-        if not exists:
-            print(f"2. creating room {room}")
-            L.cli("map.generateRoom('%s', {sources: 2, controller: true, mineral: false, keeperLairs: false})" % room)
-        else:
-            print(f"2. room {room} exists: replacing it")
+        # an earlier version made the export's room OFF the map: remove it, it crashes the engine
+        if exp["roomName"] != room and api.cli_json("storage.db.rooms.find({_id:'%s'})" % exp["roomName"]):
+            print(f"   removing {exp['roomName']} (off the test map: it breaks every player's code)")
+            L.cli("map.removeRoom('%s')" % exp["roomName"])
+            map_changed = True
+        print(f"2. replacing room {room} with {exp['roomName']}'s terrain and objects")
         L.cli("storage.db['rooms.objects'].removeWhere({room:'%s'})" % room)
         L.cli("storage.db['rooms.terrain'].update({room:'%s'},{$set:{terrain:'%s'}})" % (room, exp["terrain"]))
 
@@ -204,11 +214,22 @@ def main():
 
         # 5. make it live
         L.cli("storage.db.rooms.update({_id:'%s'},{$set:{active:true,status:'normal'}})" % room)
-        L.cli("map.openRoom('%s')" % room)
         L.cli("map.updateTerrainData()")
+        L.cli("storage.db.users.update({_id:'%s'},{$set:{rooms:['%s']}})" % (uid, room))
     finally:
         if not args.dry_run:
             api.cli("system.resumeSimulation()")
+    if map_changed and not args.dry_run:
+        # the engine's workers cache the world map: they keep crashing on the removed room until a restart
+        print("   restarting the test server (the engine caches the world map)")
+        time.sleep(15)                                  # let the database write the changes first
+        subprocess.run(["docker", "restart", container], check=True, capture_output=True)
+        for _ in range(90):
+            try:
+                api.cli("1")
+                break
+            except Exception:
+                time.sleep(2)
     if not args.dry_run:
         n = api.cli_json("storage.db['rooms.objects'].count({room:'%s'})" % room)
         print(f"5. done: {room} is live on the test server with {n} objects. Undo with:\n"
