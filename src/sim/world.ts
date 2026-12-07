@@ -561,7 +561,9 @@ export function setContainerTarget(n: number): void {
 export const TOWER_STAGE = 6;
 export const TOWER_RESERVE = 500;      // energy kept for shooting, never repaired away
 export let invadersEnabled = false;
-export function setInvadersEnabled(v: boolean): void { invadersEnabled = v; }
+// INVADERS=0 (or the trainer's --no-invaders) keeps them off whatever a mode asks for (Dennis, 2026-12-06: a
+// tower can't even be placed before RCL3, so raids at RCL1 teach nothing but losing).
+export function setInvadersEnabled(v: boolean): void { invadersEnabled = v && process.env.INVADERS !== "0"; }
 // Invader cadence. "horde": the placement-training pressure above (waves
 // every few hundred ticks after a 5000-tick grace). "harvest": the REAL
 // game's rule -- a raid of 1-3 invaders (1500-tick lifetime) lands each time

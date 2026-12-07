@@ -13,6 +13,9 @@ import { ExtractRun } from "./rl/extract.js";
 import { harvesterIntent } from "./sim/harvester.js";
 import { buildSnapshot, loadWorld, placeSite, stepWorld } from "./sim/world.js";
 
+// --no-invaders: no raids in this run (sets INVADERS=0 before anything reads it)
+if (process.argv.includes("--no-invaders")) process.env.INVADERS = "0";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -23,7 +26,7 @@ const wss = new WebSocketServer({ server, path: "/ws" });
 // Room exports live in rooms/ (captured from real servers by
 // Screeps-Agent's scripts/export_room.py). Pick one:
 //   npx tsx src/server.ts [rooms/W3N4.json] [--spawn-empty]
-//   npx tsx src/server.ts [rooms/W3N4.json] --train [--episodes=400] [--tps=100]
+//   npx tsx src/server.ts [rooms/W3N4.json] --train [--episodes=400] [--tps=100] [--ticks=1600] [--no-invaders]
 //   npx tsx src/server.ts [rooms/W3N4.json] --policy[=policies/harvester_q.json]
 // --train runs Q-learning LIVE in the viewer (sim speed --tps, default 100
 // ticks/sec vs 20 normally), then switches to the learned greedy policy and

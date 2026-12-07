@@ -19,6 +19,9 @@ import { writeTables } from "./tables.js";
 import { QLearner } from "./qlearn.js";
 import { ENDGAME, TrainingRun, type Policies } from "./trainer.js";
 
+// --no-invaders: no raids in this run (sets INVADERS=0 before anything reads it)
+if (process.argv.includes("--no-invaders")) process.env.INVADERS = "0";
+
 const args = process.argv.slice(2);
 const roomArg = args.find(a => a.endsWith(".json")) ?? "rooms/W3N4.json";
 const episodes = parseInt(args.find(a => /^\d+$/.test(a)) ?? "300", 10);
