@@ -103,6 +103,9 @@ function gateScore(): number {
   return run.env.world.energyUpgraded;
 }
 
+// the test lap (current tables, no exploration); the best copy is what gets saved at the end
+run.onBestCheck = (ep, t) =>
+  console.log(`      test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}`);
 run.onEpisodeEnd = (s) => {
   if (s.episode % 10 === 0 || s.episode === 1) {
     console.log(
@@ -199,7 +202,8 @@ if (solo) {
   run.saveHarvesterPolicy(out);
   console.log(`\npolicy saved: ${out}  (trained in ${secs.toFixed(1)}s; other policy files untouched)`);
 } else {
-  run.savePolicies(out, outUpgrader, outBuilder, outTransporter);
+  const saved = run.saveBestPolicies(path.dirname(out));
   saveBodies();
-  console.log(`\npolicies saved: policies/{harvester,upgrader,builder,transporter}_q.json + bodies.json  (trained in ${secs.toFixed(1)}s)`);
+  console.log(`\nBEST policies saved (episode ${saved.episode}, test score ${saved.score}): ` +
+              `policies/{harvester,upgrader,builder,transporter}_q.json + bodies.json  (trained in ${secs.toFixed(1)}s)`);
 }

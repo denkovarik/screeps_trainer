@@ -606,7 +606,15 @@ export class TrainingRun {
       this.epReward = 0;
       this.options.clear();
       this.buildersFilling.clear();
-      this.env.reset(this.finished ? ENDGAME : this.scenario());
+      const next = this.finished ? ENDGAME : this.scenario();
+      // the test lap runs HERE, after the ended episode was fully scored (placements, deaths read the
+      // world) and before the next one starts: every bestEvery episodes, and on the last one
+      if (this.bestEvery > 0 && !this.solo && this.lastEpisode && this.lastEpisode.episode !== this.lastChecked &&
+          (this.lastEpisode.episode % this.bestEvery === 0 || this.finished)) {
+        this.lastChecked = this.lastEpisode.episode;
+        this.onBestCheck?.(this.lastEpisode.episode, this.checkBest());
+      }
+      this.env.reset(next);
     }
   }
 
@@ -689,6 +697,65 @@ export class TrainingRun {
   saveHarvesterPolicy(file: string): void {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(this.agent.toJSON()));
+  }
+
+  // BEST POLICY, not the last one (Dennis, 2026-12-06: "it should save the best policy"). The score
+  // printed while training is an exploring episode (random moves, growing length), so it can't pick
+  // the best tables; a greedy test lap can. Every few episodes the CURRENT tables play a fixed lap
+  // with no exploration; the best-scoring copy is kept and is what gets saved at the end.
+  best: { score: number; episode: number; tables: string[] } | null = null;
+  bestEvery = 10;                 // test lap every N episodes (0 = never)
+  private lastChecked = -1;
+  onBestCheck: ((episode: number, r: { score: number; best: number; isBest: boolean }) => void) | null = null;
+
+  /** One greedy lap on a fixed setup (spawn full, 1 creep, the governor hiring): the creeps' total reward. */
+  greedyScore(ticks = 3000): number {
+    const saveEpsilon = this.epsilon;
+    this.env.reset(ENDGAME);          // the same setup as the end-of-training showcase (no flicker)
+    const filling = new Map<string, boolean>();
+    let total = 0;
+    for (let i = 0; i < ticks; i++) {
+      if (!this.solo && this.env.world.tick % 25 === 0) {
+        const order = scriptedGovernor(this.env, this.evolver, true);
+        if (order) this.env.trySpawnWithFallback(order.body ?? order.buildIdx, order.role);
+      }
+      const acts = new Map<string, number>();
+      for (const c of this.env.world.creeps) {
+        if (c.role === "builder") {
+          acts.set(c.id, scriptedBuilderAction(this.env, c, this.agent, filling));
+          continue;
+        }
+        const agent = c.role === "harvester" ? this.agent
+          : c.role === "transporter" ? this.transporter : this.upgrader;
+        acts.set(c.id, bestValid(agent, this.env.stateOf(c), c, vocabFor(c.role)));
+      }
+      const r = this.env.stepAll(acts);
+      for (const v of r.rewards.values()) total += v;   // the creeps' rewards, as the training score sums them
+      if (r.done) break;
+    }
+    this.epsilon = saveEpsilon;
+    return Math.round(total * 10) / 10;
+  }
+
+  /** Test the current tables; keep a copy if they beat the best so far. Call at an episode end. */
+  checkBest(): { score: number; best: number; isBest: boolean } {
+    const score = this.greedyScore();
+    const isBest = !this.best || score > this.best.score;
+    if (isBest) {
+      this.best = { score, episode: this.episode - 1, tables: [this.agent, this.upgrader, this.builder, this.transporter]
+        .map(q => JSON.stringify(q.toJSON())) };
+    }
+    return { score, best: this.best!.score, isBest };
+  }
+
+  /** Save the best tables seen (the current ones if none were tested): all four roles. */
+  saveBestPolicies(dir: string): { episode: number | null; score: number | null } {
+    fs.mkdirSync(dir, { recursive: true });
+    const names = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json"];
+    const tables = this.best?.tables ?? [this.agent, this.upgrader, this.builder, this.transporter]
+      .map(q => JSON.stringify(q.toJSON()));
+    names.forEach((n, i) => fs.writeFileSync(path.join(dir, n), tables[i]));
+    return { episode: this.best?.episode ?? null, score: this.best?.score ?? null };
   }
 
   savePolicies(harvesterFile: string, upgraderFile?: string,

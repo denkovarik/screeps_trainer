@@ -1537,6 +1537,11 @@ function connect() {
         }
         serverBootId = msg.bootId;
       }
+      if (typeof msg.paused === "boolean") {
+        // the server says whether it's paused (a live snapshot starts paused)
+        paused = msg.paused;
+        toggleBtn.textContent = paused ? "resume" : "pause";
+      }
       room = msg.room as RoomExport;
       rebuildStructureIndex();
       updateTilePanel();

@@ -84,6 +84,9 @@ if (run) {
                   `reward ${s.reward.toFixed(0)}  delivered ${s.delivered}  upgraded ${s.upgraded}`);
     }
   };
+  // the test lap (current tables, no exploration); the best copy is what gets saved at the end
+  if (run instanceof TrainingRun) run.onBestCheck = (ep, t) =>
+    console.log(`    test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}`);
 }
 let policySaved = !trainMode; // only a live TRAINING run saves at the end
 
@@ -121,7 +124,11 @@ app.get("/client.js", (_req, res) => {
   });
 });
 
-let paused = false;
+// A live snapshot (export_room.py --live) starts PAUSED in the scripted viewer, so its creeps can't age out
+// before anyone looks (at 20 ticks/sec a real creep's last ~1400 ticks are gone in ~70 s). --run starts it
+// running anyway. Training modes always run.
+let paused = !run && !!world.room.state && !argv.includes("--run");
+if (paused) console.log("paused at the captured state: press resume in the viewer (or start with --run)");
 let lastRoom = run ? run.env.world.room : null;
 let lastStructureCount = lastRoom ? lastRoom.structures.length : 0;
 
@@ -133,7 +140,9 @@ const BOOT_ID = `${process.pid}-${Date.now()}`;
 wss.on("connection", (ws) => {
   // Send room once (the CURRENT world's room — training resets swap worlds)
   const room = run ? run.env.world.room : world.room;
-  ws.send(JSON.stringify({ type: "room", room, bootId: BOOT_ID }));
+  ws.send(JSON.stringify({ type: "room", room, bootId: BOOT_ID, paused }));
+  // the current state right away, so a paused world is visible (the tick loop sends nothing while paused)
+  ws.send(JSON.stringify({ type: "snap", snap: buildSnapshot(run ? run.env.world : world) }));
 
   ws.on("message", (buf) => {
     try {
@@ -203,10 +212,9 @@ setInterval(() => {
         run.saveHarvesterPolicy(out);
         console.log(`training finished -> greedy showcase; policy saved: ${out}`);
       } else {
-        const outUpgrader = path.resolve(process.cwd(), "policies/upgrader_q.json");
-        const outBuilder = path.resolve(process.cwd(), "policies/builder_q.json");
-        run.savePolicies(out, outUpgrader, outBuilder);
-        console.log(`training finished -> greedy showcase; policies saved (all three)`);
+        const saved = (run as TrainingRun).saveBestPolicies(path.resolve(process.cwd(), "policies"));
+        console.log(`training finished -> greedy showcase; saved the BEST policies ` +
+                    `(episode ${saved.episode}, test score ${saved.score}) for all four roles in policies/`);
       }
       console.log(run.policyTable());
     }
