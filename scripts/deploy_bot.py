@@ -15,6 +15,7 @@ Steps:
   3. BACKUP    the code currently on the server goes to logs/deploys/<time>-<target>/ first, because an
                upload REPLACES every module there
   4. UPLOAD    every bot/*.js to branch "default" via /api/user/code
+  5. VIEW      test only: Screeps-Agent's live room viewer (localhost:8787) opens as a browser tab
 
 Server and login come from ../Screeps-Agent/.env.<profile> (test -> dev, prod -> official).
 Note: the test server still holds the old W3N4 setup; loading a room export (W29S44) onto it isn't
@@ -76,6 +77,7 @@ def main():
     ap.add_argument("target", choices=["test", "prod"])
     ap.add_argument("--yes", action="store_true", help="required for prod (the live room)")
     ap.add_argument("--skip-codegen", action="store_true", help="upload bot/ as it is")
+    ap.add_argument("--no-view", action="store_true", help="test: don't open the live room view")
     args = ap.parse_args()
 
     if args.target == "prod" and not args.yes:
@@ -123,6 +125,36 @@ def main():
         sys.exit(f"upload failed: {resp}")
     print(f"deployed {len(modules)} modules ({sum(map(len, modules.values()))} bytes) to {args.target}: "
           f"{cfg.server}" + (f" {cfg.shard}" if cfg.shard else ""))
+    if args.target == "test" and not args.no_view:
+        open_live_view(cfg)
+
+
+VIEW_PORT = 8787
+
+
+def open_live_view(cfg):
+    """5. VIEW (test): Screeps-Agent's live room viewer on the test server's room, opened as a browser tab."""
+    url = f"http://localhost:{VIEW_PORT}"
+    if not server_up_plain(url):
+        os.makedirs(os.path.join(TRAINER, "logs"), exist_ok=True)
+        log = open(os.path.join(TRAINER, "logs", "live_view.log"), "a")
+        subprocess.Popen([sys.executable, "scripts/room_live_server.py", str(VIEW_PORT)], cwd=AGENT,
+                         env={**os.environ, "SCREEPS_PROFILE": PROFILES["test"]}, stdout=log, stderr=log,
+                         start_new_session=True)
+        for _ in range(20):
+            if server_up_plain(url):
+                break
+            time.sleep(0.5)
+    subprocess.run([sys.executable, "scripts/open_viewer_tabs.py", url], cwd=AGENT, capture_output=True)
+    print(f"5. live view of room {cfg.room} on the test server: {url}")
+
+
+def server_up_plain(url):
+    try:
+        with urllib.request.urlopen(url, timeout=2):
+            return True
+    except Exception:
+        return False
 
 
 if __name__ == "__main__":
