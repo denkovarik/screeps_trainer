@@ -757,8 +757,12 @@ export class TrainingRun {
       this.best = { score, episode: this.episode - 1, tables: [this.agent, this.upgrader, this.builder, this.transporter]
         .map(q => JSON.stringify(q.toJSON())) };
     }
+    // on disk at once (Dennis, 2026-12-07): a long run (25k-tick episodes, hours) can be deployed mid-way,
+    // and a crash or Ctrl-C no longer loses the best tables
+    if (isBest && this.autosaveDir) this.saveBestPolicies(this.autosaveDir);
     return { score, best: this.best!.score, isBest };
   }
+  autosaveDir: string | null = null;     // set by server.ts / train.ts: write the best here whenever it improves
 
   /** Save the best tables seen (the current ones if none were tested): all four roles. */
   saveBestPolicies(dir: string): { episode: number | null; score: number | null } {

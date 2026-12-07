@@ -107,6 +107,7 @@ function gateScore(): number {
 }
 
 // the test lap (current tables, no exploration); the best copy is what gets saved at the end
+if (!solo) run.autosaveDir = path.resolve(process.cwd(), "policies");
 run.onBestCheck = (ep, t) =>
   console.log(`      test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}` +
               `\n      build order so far: ${run.buildOrder.describe()}`);
