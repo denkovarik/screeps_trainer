@@ -20,6 +20,16 @@ function primarySinkFree(room) {
   } }).length > 0;
 }
 
+// The transporter state's "energy to haul" bit: a stocked buffer, or 10+ on the
+// ground, in a tombstone or in a ruin. Same as the trainer (macros.ts haulableEnergy).
+function haulableEnergy(room) {
+  if (buffersHaveEnergy(room)) return true;
+  var ten = function (o) { return (o.amount !== undefined ? o.amount : o.store.getUsedCapacity(RESOURCE_ENERGY)) >= 10; };
+  return room.find(FIND_DROPPED_RESOURCES, { filter: function (d) { return d.resourceType === RESOURCE_ENERGY && ten(d); } }).length > 0 ||
+    room.find(FIND_TOMBSTONES, { filter: ten }).length > 0 ||
+    room.find(FIND_RUINS, { filter: ten }).length > 0;
+}
+
 function buffersHaveEnergy(room) {
   return bufferList(room).some(function (s) {
     return s.store.getUsedCapacity(RESOURCE_ENERGY) > 0;
@@ -414,6 +424,19 @@ function doLoadup(creep) {
     if (creep.pickup(pile) === ERR_NOT_IN_RANGE) smartMove(creep, pile);
     return;
   }
+  // Then tombstones (a dead creep's cargo) and ruins: both vanish with their
+  // energy. Same order as the trainer (src/sim/macros.ts loadup).
+  var salvage = creep.pos.findClosestByPath(FIND_TOMBSTONES, { filter: function (t) {
+    return t.store.getUsedCapacity(RESOURCE_ENERGY) >= 10;
+  } }) || creep.pos.findClosestByPath(FIND_RUINS, { filter: function (r) {
+    return r.store.getUsedCapacity(RESOURCE_ENERGY) >= 10;
+  } });
+  if (salvage) {
+    delete creep.memory.loadedFrom; // salvaged energy can be banked anywhere
+    creep.memory.haulTarget = salvage.id;
+    if (creep.withdraw(salvage, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, salvage);
+    return;
+  }
   var stocked = bufferList(creep.room).filter(function (s) {
     return s.store.getUsedCapacity(RESOURCE_ENERGY) > 0;
   });
@@ -724,6 +747,7 @@ module.exports = {
   doUrgentRepair: doUrgentRepair,
   primarySinkFree: primarySinkFree,
   buffersHaveEnergy: buffersHaveEnergy,
+  haulableEnergy: haulableEnergy,
   buffersUnbalanced: buffersUnbalanced,
   yieldToNeighbors: yieldToNeighbors,
   macros: MACROS

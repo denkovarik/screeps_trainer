@@ -9,7 +9,7 @@
 // Each creep sees its own state and earns its own reward; crowding around
 // sources is real (creeps exclude each other), so with enough creeps the
 // congestion training comes from the swarm itself.
-import { balanceError, BUILDER_ACTIONS, buffers, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import { haulableEnergy, balanceError, BUILDER_ACTIONS, buffers, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
 import {
   BODY_MENU, CREEP_LIFESPAN, loadWorld, stepWorld, trySpawnCreep,
   UPGRADE_RANGE, type World,
@@ -310,10 +310,10 @@ export class HarvesterEnv {
       : role === "upgrader" ? this.storedEnergyAvailable()
       : role === "transporter" ? primarySinkFree(this.world)
       : this.world.constructionSites.length > 0) ? 1 : 0;
-    // Third bit: at-controller for workers; for transporters it's "do the
-    // buffers hold energy to haul".
+    // Third bit: at-controller for workers; for transporters it's "is there
+    // energy to haul" (buffers, ground piles, tombstones, ruins).
     const bit3 = role === "transporter"
-      ? (buffers(this.world).some(b => b.energy > 0) ? 1 : 0)
+      ? (haulableEnergy(this.world) ? 1 : 0)
       : (Math.max(Math.abs(creep.x - ctrl.x), Math.abs(creep.y - ctrl.y)) <= UPGRADE_RANGE ? 1 : 0);
     return (carry * 2 + context) * 2 + bit3;
   }

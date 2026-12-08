@@ -9,7 +9,7 @@ var Q = require('q.transporter');
 var ACTIONS = ['loadup', 'fill', 'balance'];
 
 module.exports.run = function (creep) {
-  lib.runWithPolicy(creep, Q, ACTIONS, lib.primarySinkFree, lib.buffersHaveEnergy);
+  lib.runWithPolicy(creep, Q, ACTIONS, lib.primarySinkFree, lib.haulableEnergy);
   lib.drawTravelPath(creep); // dashed route in the game client
 
   // Anti-hoard failsafe: idle for 5+ ticks while holding energy -> give the

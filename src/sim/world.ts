@@ -101,6 +101,17 @@ export function setBuildPriority(p: string[]): void {
   process.env.BUILD_PRIORITY = p.length ? p.join(",") : "none";
 }
 
+// TOMBSTONES (Dennis, 2026-12-08: dead creeps' energy sat in tombstones nobody emptied). As in the game, a dying
+// creep leaves a tombstone holding its cargo for 5 ticks per body part (TOMBSTONE_DECAY_PER_PART); the energy in
+// it doesn't decay, and when the tombstone goes it drops on the ground (then decays like any pile). Transporters
+// empty tombstones like ground piles (macros.ts loadup; the bot's doLoadup withdraws from FIND_TOMBSTONES).
+export const TOMBSTONE_DECAY_PER_PART = 5;
+export function leaveTombstone(world: World, c: SimCreep): void {
+  if (c.store <= 0) return;
+  world.dropped.push({ id: `tomb-${++world.dropSeq}`, x: c.x, y: c.y, amount: c.store,
+                       tombstone: world.tick + TOMBSTONE_DECAY_PER_PART * bodyParts(c.body) });
+}
+
 export function siteCost(world: World, type: string, x: number, y: number): number {
   const base = BUILD_COSTS[type] ?? 0;
   if (type === "road" && world.terrain[idx(x, y)] === SWAMP) return base * 5;
@@ -289,7 +300,8 @@ export type World = {
   creepSeq: number;                     // id counter for spawned creeps
   // Dropped energy on the ground (dying creeps' cargo); decays like the
   // real game: ceil(amount/1000) per tick, so small piles vanish fast.
-  dropped: { id: string; x: number; y: number; amount: number }[];
+  // tombstone: a dead creep's cargo stays in its TOMBSTONE (no decay) until this tick, then spills on the ground
+  dropped: { id: string; x: number; y: number; amount: number; tombstone?: number }[];
   dropSeq: number;
   ruinDecayAt: Map<string, number>;   // ruin id -> tick it vanishes (with its energy)
   // How long the spawn has been too poor to spawn (division-of-labor
@@ -1101,17 +1113,18 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   // lost with them, like an unattended real-game death).
   world.creeps = world.creeps.filter(c => {
     if (--c.ttl > 0) return true;
-    // Death drops the cargo where the creep stood (merged into any pile).
-    if (c.store > 0) {
-      const pile = world.dropped.find(d => d.x === c.x && d.y === c.y);
-      if (pile) pile.amount += c.store;
-      else world.dropped.push({ id: `drop-${++world.dropSeq}`, x: c.x, y: c.y, amount: c.store });
-    }
+    leaveTombstone(world, c);
     return false;
   });
 
   // Ground energy decays (real rule: ceil(amount/1000) per tick).
-  for (const d of world.dropped) d.amount -= Math.max(1, Math.ceil(d.amount / 1000));
+  for (const d of world.dropped) {
+    if (d.tombstone !== undefined) {                  // energy in a tombstone doesn't decay...
+      if (world.tick >= d.tombstone) delete d.tombstone;   // ...until the tombstone goes and it hits the ground
+      continue;
+    }
+    d.amount -= Math.max(1, Math.ceil(d.amount / 1000));
+  }
   world.dropped = world.dropped.filter(d => d.amount > 0);
   // ruins vanish (energy and all) when their decay tick arrives or they run dry
   if (world.ruinDecayAt.size > 0) {
@@ -1341,7 +1354,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
             world.energyDropped += overflow;
             world.energyDroppedBy[creep.role] = (world.energyDroppedBy[creep.role] ?? 0) + overflow;
             creep.dropped = (creep.dropped ?? 0) + overflow;
-            const pile = world.dropped.find(d => d.x === creep.x && d.y === creep.y);
+            const pile = world.dropped.find(d => d.x === creep.x && d.y === creep.y && d.tombstone === undefined);
             if (pile) pile.amount += overflow;
             else world.dropped.push({ id: `drop-${++world.dropSeq}`, x: creep.x, y: creep.y, amount: overflow });
           }
@@ -1679,6 +1692,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         const shield = defenseAt.get(idx(victim.x, victim.y));
         if (shield?.type === "rampart") { hitDefense(shield); continue; }
         world.creeps = world.creeps.filter(c => c !== victim);
+        leaveTombstone(world, victim);
         world.hostileDamage += 200;      // a worker creep's rough value
         continue;
       }

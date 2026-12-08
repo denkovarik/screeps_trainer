@@ -41,6 +41,13 @@ export function buffers(world: World): BufferInfo[] {
   return out;
 }
 
+/** Energy a transporter's loadup can collect: a stocked buffer, or 10+ in a ground pile, tombstone or ruin
+ *  (the transporter state's "energy to haul" bit; the bot's lib.haulableEnergy mirrors it). */
+export function haulableEnergy(world: World): boolean {
+  return buffers(world).some(b => b.energy > 0) || world.dropped.some(d => d.amount >= 10) ||
+    world.room.structures.some(s => s.type === "ruin" && (world.structureEnergy.get(s.id)?.energy ?? 0) >= 10);
+}
+
 export function primarySinkFree(world: World): boolean {
   for (const s of world.room.structures) {
     if (!PRIMARY_SINKS.includes(s.type)) continue;
@@ -468,7 +475,9 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
         return { type: "idle" };
       }
       // Dropped energy first: it's decaying, so scooping it is always worth
-      // more than the same energy sitting safely in a buffer.
+      // more than the same energy sitting safely in a buffer. Tombstones (a
+      // dead creep's cargo, world.dropped with .tombstone) and ruins count
+      // too: both vanish with their energy (2026-12-08; the bot mirrors it).
       const piles = unclaimedFirst(world, creep, world.dropped.filter(d => d.amount >= 10));
       if (piles.length > 0) {
         const pile = nearest(world, creep, piles) ?? piles[0];
@@ -477,6 +486,14 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
           return { type: "pickup", pileId: pile.id };
         }
         return moveToward(world, creep, pile);
+      }
+      const ruins = unclaimedFirst(world, creep, world.room.structures.filter(s =>
+        s.type === "ruin" && (world.structureEnergy.get(s.id)?.energy ?? 0) >= 10));
+      if (ruins.length > 0) {
+        const ruin = nearest(world, creep, ruins) ?? ruins[0];
+        creep.targetId = ruin.id;
+        if (chebyshev(creep.x, creep.y, ruin.x, ruin.y) <= 1) return { type: "withdraw", structureId: ruin.id };
+        return moveToward(world, creep, ruin);
       }
       const stocked = buffers(world).filter(b => b.energy > 0);
       if (stocked.length === 0) {
