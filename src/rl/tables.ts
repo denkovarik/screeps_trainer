@@ -2,6 +2,7 @@
 // Used by the codegen CLI and by training CHECKPOINTS (tables refresh every
 // few episodes mid-run, so the live bot never waits for a full training run
 // to finish before getting smarter).
+import { DEFAULT_PLAN, describePlan, planFromJSON, planToJSON } from "./defense.js";
 import fs from "node:fs";
 import path from "node:path";
 import { QLearner } from "./qlearn.js";
@@ -41,6 +42,7 @@ function writeBodies(quiet: boolean): void {
 export function writeTables(quiet = false): void {
   writeBodies(quiet);
   writeBuildOrder(quiet);
+  writeDefense(quiet);
   for (const [policyFile, moduleFile] of POLICIES) {
     const src = path.resolve(process.cwd(), policyFile);
     if (!fs.existsSync(src)) continue;
@@ -67,4 +69,25 @@ function writeBuildOrder(quiet = false): void {
     `// The learned build order: builders take the first open site in this list, others nearest-first.\n` +
     `module.exports = ${JSON.stringify(order)};\n`);
   if (!quiet) console.log(`build order written: bot/buildorder.js (${order.map((o: any) => `${o.type}@${o.x},${o.y}`).join(" > ") || "nearest-first"})`);
+  // the --build-priority the build order was trained with -> bot/buildpriority.js (site types built first)
+  const priority = fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).priority ?? [] : [];
+  fs.writeFileSync(path.resolve(process.cwd(), "bot/buildpriority.js"),
+    `// AUTO-GENERATED from policies/build_order.json — do not hand-edit.\n` +
+    `// Build priority (--build-priority): builders finish sites of these types first, in this order, then follow\n` +
+    `// the build order. Same rule as the trainer (src/sim/macros.ts "build").\n` +
+    `module.exports = ${JSON.stringify(priority)};\n`);
+  if (!quiet) console.log(`build priority written: bot/buildpriority.js (${priority.join(" > ") || "none"})`);
+}
+
+// The learned defense plan (policies/defense.json, saved by the trainer) -> bot/defense.js: who raises ramparts/
+// walls and how high (rl/defense.ts). towerRaise null = no cap. No file = the default plan, the sim's old behavior.
+function writeDefense(quiet = false): void {
+  const src = path.resolve(process.cwd(), "policies/defense.json");
+  const out = path.resolve(process.cwd(), "bot/defense.js");
+  const plan = planFromJSON(fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).plan : planToJSON(DEFAULT_PLAN));
+  fs.writeFileSync(out, `// AUTO-GENERATED from policies/defense.json — do not hand-edit.\n` +
+    `// The learned defense plan: builderRaise = hits builders raise ramparts/walls to (0 = never), builderFirst =\n` +
+    `// before building sites, towerRaise = hits the tower raises them to (at least 10k, null = no cap).\n` +
+    `module.exports = ${JSON.stringify(planToJSON(plan))};\n`);
+  if (!quiet) console.log(`defense plan written: bot/defense.js (${describePlan(plan)})`);
 }

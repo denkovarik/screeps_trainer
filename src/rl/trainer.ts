@@ -17,9 +17,11 @@ import { BodyEvolver } from "./evolve.js";
 import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js";
 import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
-import { BuildOrderEvolver } from "./buildorder.js";
+import { BuildOrderEvolver, withPriority } from "./buildorder.js";
+import { DefenseEvolver, planToJSON, type DefensePlan } from "./defense.js";
+import { applySaved, configureColonySim, type Saved } from "./session.js";
 import { BUILDER_ACTIONS, HARVESTER_ACTIONS, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
-import { setContainerDecay, setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots, TOWER_STAGE } from "../sim/world.js";
+import { BUILD_PRIORITY, setContainerDecay, setContainerPlacer, setContainerPlacementMode, setContainerSpacing, setContainerTarget, setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots, TOWER_STAGE } from "../sim/world.js";
 import type { TrainInfo } from "../shared.js";
 
 // A placement is judged by the wealth-throughput window it created (from
@@ -119,6 +121,10 @@ type Option = {
   ticks: number;
 };
 
+// One greedy defense-plan lap every N training episodes (rl/defense.ts); DEFENSE_EVAL_EVERY=0 turns plan
+// learning off (the saved/default plan is used as is). Each lap costs one full-length episode.
+export const DEFENSE_EVAL_EVERY = Math.max(0, Number(process.env.DEFENSE_EVAL_EVERY || 3) || 0);
+
 export class TrainingRun {
   readonly env: HarvesterEnv;
   readonly agent: QLearner;        // the harvester class (shared by all of that role)
@@ -163,19 +169,13 @@ export class TrainingRun {
 
   // Playback: no learning, no exploration — just the loaded policies playing
   // the endgame showcase on repeat (the spawner grows the swarm itself).
-  static greedy(roomPath: string, policies: Policies, maxTicks = 800): TrainingRun {
-    const run = new TrainingRun(roomPath, 0, maxTicks, policies);
+  /** A run that only PLAYS saved policies (the viewer): tables, bodies, build order and defense plan from
+   *  loadSaved(), no learning. Play it with GreedyLap -- the same lap the trainer's test laps score. */
+  static forReplay(roomPath: string, maxTicks: number, saved: Saved): TrainingRun {
+    const run = new TrainingRun(roomPath, 0, maxTicks, saved.policies);
     run.finished = true;
     run.epsilon = 0;
-    // the learned build order too, if one was saved (else builders go nearest-first)
-    const bo = path.resolve(process.cwd(), "policies/build_order.json");
-    if (fs.existsSync(bo)) {
-      const saved = JSON.parse(fs.readFileSync(bo, "utf8"));
-      const order = (saved.order ?? []).map((o: { type: string; x: number; y: number }) => `${o.type}@${o.x},${o.y}`);
-      if (order.length) run.buildOrder.pool = [{ order, sum: saved.meanReward ?? 0, n: 1 }];
-    }
-    run.env.reset(ENDGAME);
-    run.env.world.buildOrder = run.buildOrder.choose(run.env.world, false);
+    applySaved(run, saved);
     return run;
   }
 
@@ -262,20 +262,7 @@ export class TrainingRun {
             // slots dropped as construction SITES, the governor hires
             // builders, transporters keep the finished tower fed against
             // the sink wall's decay, and the horde tests the result.
-            const known = Object.keys(this.placeEvolver.stages)
-              .map(Number).filter(s => (this.placeEvolver.stages[s] ?? []).length);
-            // OFF unless PLACE_REPLAY=1 (Dennis, 2026-12-06): the deployed bot never places these sites, so
-            // training with them taught habits for containers the real room won't have. Only the sites you
-            // placed (from the export) exist now. PLACE_REPLAY=1 brings back the full learned-layout replay.
-            setUnifiedSlots(process.env.PLACE_REPLAY === "1" && known.length ? Math.min(6, known.length) : 0);
-            // structures decay like the real game (containers, roads, ramparts) and builders repair them
-            setContainerDecay(true);
-            setContainerTarget(0);
-            setTowerTarget(0);
-            setContainerPlacementMode("site");
-            setInvadersEnabled(true);
-            setRepairSink(true);
-            setContainerSpacing(0);
+            configureColonySim(this.learnedLayout());      // the one colony-play setup (rl/session.ts)
           }
         }
         // alternate: even episodes replay the reigning BEST layout, odd
@@ -374,27 +361,12 @@ export class TrainingRun {
         setInvadersEnabled(towerRound);
         setRepairSink(towerRound);
       }
-    } else if (!this.placeReadonly) {
-      // exploit mode (colony training): the learned layout lands as
-      // construction SITES (the human's call: buildings must be built --
-      // the governor hires builders, a site-born tower starts EMPTY), and
-      // the sink wall drains whatever tower gets built so transporters
-      // must learn the supply line. Invaders ON (the human, 2026-07-26):
-      // creeps trained in eternal peace drifted away from correct
-      // wartime behavior -- every episode everywhere now faces the
-      // horde at tick 5000, so what the creeps optimize is what they
-      // are judged on.
-      const known = Object.keys(this.placeEvolver.stages).map(Number)
-        .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
-      setUnifiedSlots(known.length ? Math.min(6, known.length) : 0);
-      setContainerTarget(0);
-      setTowerTarget(0);
-      setContainerSpacing(0);
-      setContainerPlacementMode("site");
-      setInvadersEnabled(true);
-      const hasTower = known.some(
-        st => this.placeEvolver.stages[st]?.[0]?.type === "tower");
-      setRepairSink(hasTower);
+    } else {
+      // COLONY PLAY (training, test laps, the viewer -- read-only or not): the one shared setup, rl/session.ts.
+      // Invaders ON (the human, 2026-07-26): creeps trained in eternal peace drifted away from correct wartime
+      // behavior. Before 2026-12-08 the read-only path (branches) only applied its setup from the container
+      // placer, which never fires in a room with no learned slots: no invaders, no decay.
+      configureColonySim(this.learnedLayout());
     }
     console.log(`[placement] round ${PLACEMENT_ROUND}: exploring stage(s) ` +
       `${ROUND_EXPLORING[PLACEMENT_ROUND].join(",")}; pools carry ` +
@@ -621,6 +593,15 @@ export class TrainingRun {
       this.options.clear();
       this.buildersFilling.clear();
       if (exploring) this.buildOrder.score(this.lastEpisode?.reward ?? 0);
+      // DEFENSE PLANS are judged on a GREEDY lap (current tables, no exploration), not on the exploring
+      // episode: under heavy raids every exploring episode collapses whatever the plan, so their rewards
+      // are noise (measured 2026-12-08: exploring 3375 vs 4202, greedy 51909 vs 3917 -- the learner picked
+      // the 13x worse plan). Every DEFENSE_EVAL_EVERY episodes one extra lap plays a candidate plan.
+      if (exploring && !this.solo && DEFENSE_EVAL_EVERY > 0 && this.lastEpisode &&
+          this.lastEpisode.episode % DEFENSE_EVAL_EVERY === 0) {
+        const plan = this.defense.choose(true);
+        this.defense.score(this.greedyScore(this.env.defaultTicks, undefined, plan));
+      }
       const next = this.finished ? ENDGAME : this.scenario();
       // the test lap runs HERE, after the ended episode was fully scored (placements, deaths read the
       // world) and before the next one starts: every bestEvery episodes, and on the last one
@@ -632,6 +613,7 @@ export class TrainingRun {
       }
       this.env.reset(next);
       this.env.world.buildOrder = this.buildOrder.choose(this.env.world, !this.finished);
+      this.env.world.defensePlan = this.defense.choose(false);   // episodes play the best plan so far
     }
   }
 
@@ -721,8 +703,17 @@ export class TrainingRun {
   // the best tables; a greedy test lap can. Every few episodes the CURRENT tables play a fixed lap
   // with no exploration; the best-scoring copy is kept and is what gets saved at the end.
   best: { score: number; episode: number; tables: string[] } | null = null;
+  /** How many learned placement slots this room has, and whether one is a tower (for PLACE_REPLAY). */
+  private learnedLayout(): { slots: number; hasTower: boolean } {
+    const known = Object.keys(this.placeEvolver.stages).map(Number)
+      .filter(s => (this.placeEvolver.stages[s] ?? []).length > 0);
+    return { slots: known.length, hasTower: known.some(st => this.placeEvolver.stages[st]?.[0]?.type === "tower") };
+  }
+
   // which construction site the builders do first, learned per episode (rl/buildorder.ts)
   readonly buildOrder = new BuildOrderEvolver();
+  // who raises ramparts/walls and how high, learned per episode the same way (rl/defense.ts)
+  readonly defense = new DefenseEvolver();
   bestEvery = 10;                 // test lap every N episodes (0 = never)
   private lastChecked = -1;
   onBestCheck: ((episode: number, r: { score: number; best: number; isBest: boolean }) => void) | null = null;
@@ -730,34 +721,10 @@ export class TrainingRun {
   /** One greedy lap on a fixed setup (spawn full, 1 creep, the governor hiring): the creeps' total reward. */
   // ticks: the full episode length by default (Dennis, 2026-12-07): a 3000-tick lap judged only the opening of a
   // 25k-tick game, so the "best" was set at episode 40 and later, better long-game tables could never beat it
-  greedyScore(ticks = this.env.defaultTicks, onProgress?: (ticksDone: number) => void): number {
-    const saveEpsilon = this.epsilon;
-    this.env.reset(ENDGAME);          // the same setup as the end-of-training showcase (no flicker)
-    this.env.world.buildOrder = this.buildOrder.choose(this.env.world, false);   // the best order so far
-    const filling = new Map<string, boolean>();
-    let total = 0;
-    for (let i = 0; i < ticks; i++) {
-      if (!this.solo && this.env.world.tick % 25 === 0) {
-        const order = scriptedGovernor(this.env, this.evolver, true);
-        if (order) this.env.trySpawnWithFallback(order.body ?? order.buildIdx, order.role);
-      }
-      const acts = new Map<string, number>();
-      for (const c of this.env.world.creeps) {
-        if (c.role === "builder") {
-          acts.set(c.id, scriptedBuilderAction(this.env, c, this.agent, filling));
-          continue;
-        }
-        const agent = c.role === "harvester" ? this.agent
-          : c.role === "transporter" ? this.transporter : this.upgrader;
-        acts.set(c.id, bestValid(agent, this.env.stateOf(c), c, vocabFor(c.role)));
-      }
-      const r = this.env.stepAll(acts);
-      for (const v of r.rewards.values()) total += v;   // the creeps' rewards, as the training score sums them
-      if (r.done) break;
-      if (onProgress && (i + 1) % 2000 === 0) onProgress(i + 1);
-    }
-    this.epsilon = saveEpsilon;
-    return Math.round(total * 10) / 10;
+  greedyScore(ticks = this.env.defaultTicks, onProgress?: (ticksDone: number) => void, plan?: DefensePlan): number {
+    const lap = new GreedyLap(this, { ticks, plan });
+    while (!lap.step()) if (onProgress && lap.ticks % 2000 === 0) onProgress(lap.ticks);
+    return Math.round(lap.total * 10) / 10;
   }
 
   /** Test the current tables; keep a copy if they beat the best so far. Call at an episode end. */
@@ -791,11 +758,21 @@ export class TrainingRun {
     const tables = this.best?.tables ?? [this.agent, this.upgrader, this.builder, this.transporter]
       .map(q => JSON.stringify(q.toJSON()));
     names.forEach((n, i) => fs.writeFileSync(path.join(dir, n), tables[i]));
-    const order = this.buildOrder.best();
-    if (order) fs.writeFileSync(path.join(dir, "build_order.json"), JSON.stringify({
-      order: order.order.map(k => { const m = k.match(/^(\w+)@(\d+),(\d+)$/)!; return { type: m[1], x: +m[2], y: +m[3] }; }),
-      meanReward: Math.round(order.sum / order.n), episodes: order.n }, null, 1));
+    this.saveStrategy(dir);
     return { episode: this.best?.episode ?? null, score: this.best?.score ?? null };
+  }
+
+  /** The learned build order (+ the --build-priority it was trained with) and defense plan -> dir/build_order.json
+   *  and dir/defense.json. One writer for train.ts, server.ts and the branch workers. */
+  saveStrategy(dir: string): void {
+    const order = this.buildOrder.best();
+    if (order || BUILD_PRIORITY.length) fs.writeFileSync(path.join(dir, "build_order.json"), JSON.stringify({
+      order: withPriority(order?.order ?? []).map(k => { const m = k.match(/^(\w+)@(\d+),(\d+)$/)!; return { type: m[1], x: +m[2], y: +m[3] }; }),
+      meanReward: order ? Math.round(order.sum / order.n) : 0, episodes: order?.n ?? 0,
+      priority: BUILD_PRIORITY }, null, 1));
+    const plan = this.defense.best();
+    if (plan) fs.writeFileSync(path.join(dir, "defense.json"), JSON.stringify({
+      plan: planToJSON(plan.plan), meanReward: Math.round(plan.sum / plan.n), episodes: plan.n }, null, 1));
   }
 
   savePolicies(harvesterFile: string, upgraderFile?: string,
@@ -813,5 +790,56 @@ export class TrainingRun {
       fs.mkdirSync(path.dirname(transporterFile), { recursive: true });
       fs.writeFileSync(transporterFile, JSON.stringify(this.transporter.toJSON()));
     }
+  }
+}
+
+/** HOW A POLICY PLAYS -- the one implementation (Dennis, 2026-12-08: trainer and viewer run the same code).
+ *  The trainer's test laps (greedyScore: picking the best tables, judging defense plans) and the viewer's replay
+ *  (server.ts --policy) both step this, so what you watch is exactly what was scored: the ENDGAME setup, the
+ *  best build order and defense plan, the governor hiring greedily every 25 ticks, builders scripted, every
+ *  other creep taking its table's best valid action, no exploration and no learning. */
+export class GreedyLap {
+  total = 0;               // the creeps' summed reward, as the training score sums it
+  ticks = 0;
+  done = false;
+  private readonly filling = new Map<string, boolean>();
+
+  private readonly maxTicks: number;
+  private readonly hiring: boolean;
+
+  /** opts: ticks (default the episode length), plan (default the best defense plan), setup (default ENDGAME),
+   *  hiring (default on unless solo) -- train.ts's diagnostic evals vary the setup; scoring and the viewer don't. */
+  constructor(private readonly run: TrainingRun,
+              opts: { ticks?: number; plan?: DefensePlan; setup?: ResetOptions; hiring?: boolean } = {}) {
+    this.maxTicks = opts.ticks ?? run.env.defaultTicks;
+    this.hiring = opts.hiring ?? !run.solo;
+    run.env.reset(opts.setup ?? ENDGAME);   // the same setup as the end-of-training showcase (no flicker)
+    run.env.world.buildOrder = run.buildOrder.choose(run.env.world, false);   // the best order so far
+    run.env.world.defensePlan = opts.plan ?? run.defense.choose(false);       // and the best defense plan
+  }
+
+  /** One world tick. Returns true when the lap is over (the episode ended or maxTicks reached). */
+  step(): boolean {
+    if (this.done) return true;
+    const run = this.run, env = run.env;
+    if (this.hiring && env.world.tick % 25 === 0) {
+      const order = scriptedGovernor(env, run.evolver, true);
+      if (order) env.trySpawnWithFallback(order.body ?? order.buildIdx, order.role);
+    }
+    const acts = new Map<string, number>();
+    for (const c of env.world.creeps) {
+      if (c.role === "builder") {
+        acts.set(c.id, scriptedBuilderAction(env, c, run.agent, this.filling));
+        continue;
+      }
+      const agent = c.role === "harvester" ? run.agent
+        : c.role === "transporter" ? run.transporter : run.upgrader;
+      acts.set(c.id, bestValid(agent, env.stateOf(c), c, vocabFor(c.role)));
+    }
+    const r = env.stepAll(acts);
+    for (const v of r.rewards.values()) this.total += v;
+    this.ticks++;
+    if (r.done || this.ticks >= this.maxTicks) this.done = true;
+    return this.done;
   }
 }

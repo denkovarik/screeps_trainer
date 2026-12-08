@@ -14,7 +14,7 @@
 //      to the harvester table).
 //   3. Transporters, harvesters, upgraders up to their ADAPTIVE quotas.
 // Replacement is automatic: TTL deaths drop the counts, the quotas refill.
-import { repairTargets } from "../sim/world.js";
+import { defenseTargets, planOf, repairTargets } from "../sim/world.js";
 import type { BodySpec, CreepRole, SimCreep } from "../shared.js";
 import { balanceError, buffers, primarySinkFree } from "../sim/macros.js";
 import { BODY_MENU, bodyCostOf, type World } from "../sim/world.js";
@@ -206,7 +206,9 @@ export function scriptedGovernor(
   const buffersBuilt = w.room.structures.some(
     st => st.type === "container" || st.type === "storage");
 
-  const builderTarget = w.constructionSites.length > 0 ? BUILDER_CREW : 0;
+  // no site but the learned defense plan has builders raising ramparts/walls: one standing builder (the bot keeps one too)
+  const builderTarget = w.constructionSites.length > 0 ? BUILDER_CREW
+    : defenseTargets(w, planOf(w).builderRaise).length > 0 ? 1 : 0;
   const quota = workforceQuotas(env);
 
   const budget = bodyBudget(w);
@@ -236,7 +238,8 @@ export function scriptedBuilderAction(
 ): number {
   // work = a site to build or something to repair (builders keep their fill/work cycle for both)
   const anyOpen = env.world.constructionSites.some(st => st.progress < st.cost)
-    || repairTargets(env.world, false).length > 0;
+    || repairTargets(env.world, false).length > 0
+    || defenseTargets(env.world, planOf(env.world).builderRaise).length > 0;   // learned plan: builders raise defenses
   if (anyOpen) {
     if (creep.store === 0) filling.set(creep.id, true);
     else if (creep.store >= creep.storeCapacity) filling.set(creep.id, false);

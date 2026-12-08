@@ -6,7 +6,17 @@
 // harvest trip shorter). Like the body evolver: random orders first, then mostly small mutations of the
 // best (swap two, move one up), with the leaders re-run now and then so one lucky episode can't hold the
 // title. Sites the order doesn't know (placed later) fall back to nearest-first.
-import type { World } from "../sim/world.js";
+import { BUILD_PRIORITY, type World } from "../sim/world.js";
+
+/** The order with --build-priority applied: sites of the listed types first (in the listed order), the rest
+ *  after; the learned order is kept within each group (a stable sort). Every order the evolver tries, prints and
+ *  saves goes through this, so build_order.json and the log show the order builders actually follow (Dennis,
+ *  2026-12-08: the log printed the raw learned order, road first, while builders were doing ramparts first). */
+export function withPriority(order: string[]): string[] {
+  if (!BUILD_PRIORITY.length) return order;
+  const rank = (k: string) => { const i = BUILD_PRIORITY.indexOf(k.slice(0, k.indexOf("@"))); return i < 0 ? BUILD_PRIORITY.length : i; };
+  return order.map((k, i) => ({ k, i })).sort((a, b) => rank(a.k) - rank(b.k) || a.i - b.i).map(e => e.k);
+}
 
 export type OrderElite = { order: string[]; sum: number; n: number };
 
@@ -42,7 +52,7 @@ export class BuildOrderEvolver {
     const keys = BuildOrderEvolver.keysOf(world);
     // replay (no exploring): the best order as saved; entries for sites that aren't there are skipped by
     // orderedSite, sites it doesn't list go nearest-first -- an export redone after training still works
-    if (!explore) { this.current = null; return this.best()?.order; }
+    if (!explore) { this.current = null; const b = this.best(); return b ? withPriority(b.order) : undefined; }
     if (keys.length < 2) { this.current = null; return undefined; }
     const sig = keys.join("|");
     if (sig !== this.keysSig) {           // different set of sites: keep only orders over these keys
@@ -57,6 +67,7 @@ export class BuildOrderEvolver {
     else if (r < 0.25) order = lead.order.slice();                       // re-run the leader
     else if (r < 0.8) order = mutate(lead.order);
     else order = mutate(this.pool[Math.floor(Math.random() * this.pool.length)].order);
+    order = withPriority(order);
     const k = order.join("|");
     this.current = this.pool.find(e => e.order.join("|") === k) ?? { order, sum: 0, n: 0 };
     return order;
@@ -78,7 +89,7 @@ export class BuildOrderEvolver {
 
   describe(): string {
     const b = this.best();
-    return b ? `${b.order.join(" > ")}  (mean reward ${(b.sum / b.n).toFixed(0)} over ${b.n} episodes)` : "none";
+    return b ? `${withPriority(b.order).join(" > ")}  (mean reward ${(b.sum / b.n).toFixed(0)} over ${b.n} episodes)` : "none";
   }
 }
 

@@ -6,7 +6,7 @@
 // part of what a policy should have to learn).
 import type { CreepIntent, SimCreep } from "../shared.js";
 import { idx, stepToward, weightedField } from "./path.js";
-import { BUILD_RANGE, UPGRADE_RANGE, moveCostGrid, repairTargets, type World } from "./world.js";
+import { BUILD_PRIORITY, BUILD_RANGE, UPGRADE_RANGE, defenseTargets, moveCostGrid, planOf, repairTargets, type World } from "./world.js";
 import { orderedSite } from "../rl/buildorder.js";
 
 export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance";
@@ -650,16 +650,34 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
       // then sites; with no site, repair what's below REPAIR_BELOW. Worst first, nearest among equals.
       const fix = repairTargets(world, true);
       const fixLater = open.length === 0 ? repairTargets(world, false) : [];
+      // the learned defense plan (rl/defense.ts): raise ramparts/walls below builderRaise -- before sites if
+      // builderFirst, else only when no site is open. Lowest hits first, nearest among near-equals.
+      const plan = planOf(world);
+      const defense = !fix.length && plan.builderRaise > 0 && (plan.builderFirst || open.length === 0)
+        ? defenseTargets(world, plan.builderRaise) : [];
+      if (defense.length && creep.store > 0) {
+        const low = defense[0].hits;
+        const t = nearest(world, creep, defense.filter(d => d.hits <= low + 1000)) ?? defense[0];
+        creep.targetId = t.id;
+        creep.state = "repairing";        // the viewer draws a repair beam to the structure, not a build beam
+        if (chebyshev(creep.x, creep.y, t.x, t.y) <= BUILD_RANGE) return { type: "repair", structureId: t.id };
+        return moveToward(world, creep, { id: t.id, x: t.x, y: t.y });
+      }
       const repair = fix.length ? fix : fixLater;
       if (repair.length && creep.store > 0) {
         const worst = Math.min(...repair.map(r => r.frac));
         const t = nearest(world, creep, repair.filter(r => r.frac <= worst + 0.05)) ?? repair[0];
         creep.targetId = t.id;
+        creep.state = "repairing";        // the viewer draws a repair beam to the structure, not a build beam
         if (chebyshev(creep.x, creep.y, t.x, t.y) <= BUILD_RANGE) return { type: "repair", structureId: t.id };
         return moveToward(world, creep, { id: t.id, x: t.x, y: t.y });
       }
       if (open.length === 0 || creep.store === 0) { creep.targetId = "none"; return { type: "idle" }; }
-      const site = orderedSite(open, world.buildOrder) ?? nearest(world, creep, open) ?? open[0];
+      // --build-priority: the first listed type with an open site goes first; the learned order (else nearest)
+      // picks among those
+      const pri = BUILD_PRIORITY.find(t => open.some(s => s.type === t));
+      const pool = pri ? open.filter(s => s.type === pri) : open;
+      const site = orderedSite(pool, world.buildOrder) ?? nearest(world, creep, pool) ?? pool[0];
       creep.targetId = site.id;
       if (chebyshev(creep.x, creep.y, site.x, site.y) <= BUILD_RANGE) return { type: "build", siteId: site.id };
       return moveToward(world, creep, { id: site.id, x: site.x, y: site.y });

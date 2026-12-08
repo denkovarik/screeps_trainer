@@ -13,22 +13,15 @@
 //     rarely provides), then joint --continue to add the swarm economics.
 import fs from "node:fs";
 import path from "node:path";
-import { NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, bestValid, vocabFor } from "./env.js";
-import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { writeTables } from "./tables.js";
-import { QLearner } from "./qlearn.js";
-import { ENDGAME, TrainingRun, type Policies } from "./trainer.js";
-import { applyInvaderGraceArg, INVADER_GRACE } from "../sim/world.js";
+import { ENDGAME, GreedyLap, TrainingRun } from "./trainer.js";
+import { applySaved, loadSaved, parseRunArgs } from "./session.js";
+import { describeInvaders } from "../sim/world.js";
 
-// --no-invaders: no raids in this run (sets INVADERS=0 before anything reads it)
-if (process.argv.includes("--no-invaders")) process.env.INVADERS = "0";
-
-// --invader-grace N: first raid at tick N instead of 5000
-const args = applyInvaderGraceArg(process.argv.slice(2));
-const roomArg = args.find(a => a.endsWith(".json")) ?? "rooms/W3N4.json";
+// The shared command line (rl/session.ts): room (default the newest rooms/*.live.json), --ticks N (default
+// 25000), --no-invaders, --invader-grace/-exits/-wave/-every. The episode count is the first bare number.
+const { room: roomArg, ticks: maxTicks, rest: args } = parseRunArgs(process.argv.slice(2));
 const episodes = parseInt(args.find(a => /^\d+$/.test(a)) ?? "300", 10);
-const ticksFlag = args.indexOf("--ticks");
-const maxTicks = ticksFlag !== -1 ? parseInt(args[ticksFlag + 1], 10) : 1600;
 const solo = args.includes("--solo");
 const cont = args.includes("--continue");
 // --freeze: harvesters play greedily and don't learn — the joint stage
@@ -40,40 +33,19 @@ const freeze = args.includes("--freeze");
 const cpFlag = args.indexOf("--checkpoint");
 const checkpoint = cpFlag !== -1 ? parseInt(args[cpFlag + 1], 10) : 0;
 
-const policies: Policies = {};
-if (cont) {
-  const load = (file: string, states: number, actions: number): QLearner | undefined => {
-    const p = path.resolve(process.cwd(), file);
-    if (!fs.existsSync(p)) return undefined;
-    const q = QLearner.fromJSON(JSON.parse(fs.readFileSync(p, "utf8")));
-    if (q.numStates !== states || q.numActions !== actions) {
-      console.log(`ignoring ${file}: stale table shape`);
-      return undefined;
-    }
-    console.log(`continuing from ${file}`);
-    return q;
-  };
-  policies.harvester = load("policies/harvester_q.json", NUM_STATES, 3);
-  policies.upgrader = load("policies/upgrader_q.json", NUM_STATES, UPGRADER_NUM_ACTIONS);
-  policies.transporter = load("policies/transporter_q.json", NUM_STATES, TRANSPORTER_NUM_ACTIONS);
-}
-
+// --continue: start from everything saved in policies/ (tables, bodies, build order, defense plan) -- the one
+// loader the viewer and the branches use too
+const saved = cont ? loadSaved(path.resolve(process.cwd(), "policies")) : null;
 const roomPath = path.resolve(process.cwd(), roomArg);
-const run = new TrainingRun(roomPath, episodes, maxTicks, policies,
-                            policies.harvester ? 0.3 : 1.0, solo, freeze);
-
-// Gene pool continuity: seed from the last run's pool so evolution keeps
-// climbing instead of rediscovering the wheel every training run.
+const run = new TrainingRun(roomPath, episodes, maxTicks, saved?.policies ?? {},
+                            saved?.policies.harvester ? 0.3 : 1.0, solo, freeze);
+if (saved) applySaved(run, saved);
 const bodiesFile = path.resolve(process.cwd(), "policies/bodies.json");
-if (cont && fs.existsSync(bodiesFile)) {
-  run.evolver.pools = JSON.parse(fs.readFileSync(bodiesFile, "utf8"));
-  console.log("continuing gene pool from policies/bodies.json");
-}
 const saveBodies = () => fs.writeFileSync(bodiesFile, JSON.stringify(run.evolver.toJSON(), null, 1));
 
 console.log(`training ${solo ? "harvester SOLO (flicker on, no spawner)" : "harvester + spawner JOINTLY (no artificial blocking)"}` +
             `${freeze ? " [harvester FROZEN]" : ""} on ${roomArg}: ${episodes} episodes x up to ${maxTicks} ticks` +
-            `${process.env.INVADERS === "0" ? " (no invaders)" : ` (first raid ~tick ${INVADER_GRACE})`}\n`);
+            ` (${describeInvaders()})\n`);
 
 // CHECKPOINT QUALITY GATE (2026-07-13, after a mid-training checkpoint
 // shipped an upgrader table with one flipped cell — refuel-at-controller —
@@ -83,29 +55,10 @@ console.log(`training ${solo ? "harvester SOLO (flicker on, no spawner)" : "harv
 // Exploration-phase noise stays quarantined; only competent tables ship.
 let bestGate = 0;
 
+// checkpoint gate: a 3000-tick greedy lap from a 1-creep start; the score is energy upgraded
 function gateScore(): number {
-  const saveEpsilon = run.epsilon;
-  run.env.reset({ spawnStartsFull: true, creeps: 1 });
-  const filling = new Map<string, boolean>();
-  for (let i = 0; i < 3000; i++) {
-    if (run.env.world.tick % 25 === 0) {
-      const order = scriptedGovernor(run.env, run.evolver, true);
-      if (order) run.env.trySpawnWithFallback(order.body ?? order.buildIdx, order.role);
-    }
-    const acts = new Map<string, number>();
-    for (const c of run.env.world.creeps) {
-      if (c.role === "builder") {
-        acts.set(c.id, scriptedBuilderAction(run.env, c, run.agent, filling));
-        continue;
-      }
-      const agent = c.role === "harvester" ? run.agent
-        : c.role === "transporter" ? run.transporter
-        : run.upgrader;
-      acts.set(c.id, bestValid(agent, run.env.stateOf(c), c, vocabFor(c.role)));
-    }
-    if (run.env.stepAll(acts).done) break;
-  }
-  run.epsilon = saveEpsilon;
+  const lap = new GreedyLap(run, { ticks: 3000, setup: { spawnStartsFull: true, creeps: 1 } });
+  while (!lap.step());
   return run.env.world.energyUpgraded;
 }
 
@@ -113,7 +66,8 @@ function gateScore(): number {
 if (!solo) run.autosaveDir = path.resolve(process.cwd(), "policies");
 run.onBestCheck = (ep, t) =>
   console.log(`      test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far" : `  (best ${t.best})`}` +
-              `\n      build order so far: ${run.buildOrder.describe()}`);
+              `\n      build order so far: ${run.buildOrder.describe()}` +
+              `\n      defense plan so far: ${run.defense.describe()}`);
 run.onEpisodeEnd = (s) => {
   if (s.episode % 10 === 0 || s.episode === 1) {
     console.log(
@@ -146,30 +100,11 @@ const secs = (performance.now() - t0) / 1000;
 
 console.log(`\nlearned policy:\n${run.policyTable()}`);
 
-// Greedy evaluations: what the trained policy actually earns.
-// (Drive env+agent directly -- run.tick() auto-resets at episode end,
-// which would wipe the world's counters before we can read them.)
+// Greedy evaluations: what the trained policy actually earns (GreedyLap, the same play as the test laps and
+// the viewer; run.tick() would auto-reset at episode end and wipe the counters before we read them).
 function evalRun(label: string, opts: Parameters<typeof run.env.reset>[0], useSpawner: boolean) {
-  run.env.reset(opts);
-  const filling = new Map<string, boolean>();
-  for (let i = 0; i < maxTicks; i++) {
-    if (useSpawner && run.env.world.tick % 25 === 0) {
-      const order = scriptedGovernor(run.env, run.evolver, true); // champions only
-      if (order) run.env.trySpawnWithFallback(order.body ?? order.buildIdx, order.role);
-    }
-    const actions = new Map<string, number>();
-    for (const c of run.env.world.creeps) {
-      if (c.role === "builder") {
-        actions.set(c.id, scriptedBuilderAction(run.env, c, run.agent, filling));
-        continue;
-      }
-      const agent = c.role === "harvester" ? run.agent
-        : c.role === "transporter" ? run.transporter
-        : run.upgrader;
-      actions.set(c.id, bestValid(agent, run.env.stateOf(c), c, vocabFor(c.role)));
-    }
-    if (run.env.stepAll(actions).done) break;
-  }
+  const lap = new GreedyLap(run, { ticks: maxTicks, setup: opts, hiring: useSpawner });
+  while (!lap.step());
   const w = run.env.world;
   const h = w.creeps.filter(c => c.role === "harvester").length;
   const u = w.creeps.filter(c => c.role === "upgrader").length;

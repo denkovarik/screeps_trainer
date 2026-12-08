@@ -1,3 +1,4 @@
+import { DEFAULT_PLAN, type DefensePlan } from "../rl/defense.js";
 import fs from "node:fs";
 import type { BodySpec, CreepIntent, CreepRole, RoomExport, SimCreep, SimSite, SimSnapshot } from "../shared.js";
 import { idx, inBounds } from "./path.js";
@@ -73,6 +74,33 @@ export const SWAMP = 2;  // terrain code (0 plain, 1 wall, 2 swamp)
 
 // What a site costs HERE: roads are the one structure whose price depends
 // on the ground under them (real game: plain 300, swamp 1500).
+// BUILD PRIORITY (Dennis, 2026-12-08: "a flag where I can set the highest priority building ... build priority =
+// rampart, wall"): site types builders finish FIRST, in this order, before the learned build order (which still
+// orders the sites within a type). Set with --build-priority (rl/session.ts) or BUILD_PRIORITY=...; saved with the
+// build order (policies/build_order.json "priority") so the deployed bot (bot/buildpriority.js) and the viewer
+// follow it too. "none" = no priority.
+const SITE_ALIASES: Record<string, string> = { wall: "constructedWall", walls: "constructedWall", constructedwall: "constructedWall" };
+/** "rampart,wall" -> ["rampart", "constructedWall"]; "none" -> []; an unknown type -> null. */
+export function parseBuildPriority(v: string | undefined): string[] | null {
+  if (v === undefined) return null;
+  if (v.trim().toLowerCase() === "none" || v.trim() === "") return [];
+  const out: string[] = [];
+  for (const raw of v.split(",").map(x => x.trim()).filter(Boolean)) {
+    const k = raw.toLowerCase();
+    const t = SITE_ALIASES[k] ?? SITE_ALIASES[k.replace(/s$/, "")]
+      ?? Object.keys(BUILD_COSTS).find(b => b.toLowerCase() === k || b.toLowerCase() === k.replace(/s$/, ""));
+    if (!t) return null;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+export let BUILD_PRIORITY: string[] = parseBuildPriority(process.env.BUILD_PRIORITY) ?? [];
+/** Sets the priority for this process and its children (branch workers inherit BUILD_PRIORITY). */
+export function setBuildPriority(p: string[]): void {
+  BUILD_PRIORITY = p;
+  process.env.BUILD_PRIORITY = p.length ? p.join(",") : "none";
+}
+
 export function siteCost(world: World, type: string, x: number, y: number): number {
   const base = BUILD_COSTS[type] ?? 0;
   if (type === "road" && world.terrain[idx(x, y)] === SWAMP) return base * 5;
@@ -91,6 +119,21 @@ export function structureValuePerHit(world: World, st: { id: string; type: strin
 }
 
 /** What a builder should repair: below REPAIR_FIRST (urgent=true) or below REPAIR_BELOW; nearest-worst first. */
+/** The player's ramparts/walls below `cap` hits (and below their max), lowest hits first. Border walls without
+ *  hits are not included. */
+export function defenseTargets(world: World, cap: number): { id: string; x: number; y: number; hits: number }[] {
+  const out: { id: string; x: number; y: number; hits: number }[] = [];
+  if (cap <= 0) return out;
+  for (const st of world.room.structures) {
+    if (!DEFENSE_TYPES.has(st.type)) continue;
+    const hp = world.structureHits.get(st.id);
+    if (!hp || hp.hits >= hp.hitsMax || hp.hits >= cap) continue;
+    out.push({ id: st.id, x: st.x, y: st.y, hits: hp.hits });
+  }
+  return out.sort((a, b) => a.hits - b.hits);
+}
+export const planOf = (world: World): DefensePlan => world.defensePlan ?? DEFAULT_PLAN;
+
 export function repairTargets(world: World, urgent: boolean): { id: string; x: number; y: number; frac: number }[] {
   const out: { id: string; x: number; y: number; frac: number }[] = [];
   for (const st of world.room.structures) {
@@ -198,6 +241,8 @@ export type World = {
   constructionSites: SimSite[];
   // The learned build order (rl/buildorder.ts): site keys "type@x,y", first = build first. Unset = nearest.
   buildOrder?: string[];
+  // who raises ramparts/walls and how high (learned, rl/defense.ts); unset = DEFAULT_PLAN
+  defensePlan?: DefensePlan;
   siteSeq: number;
   builtValue: number; // cumulative energy embodied in structures completed this episode
   energyRepaired?: number; // energy builders spent on repair this episode
@@ -212,7 +257,7 @@ export type World = {
   hostiles: { id: string; x: number; y: number; hits: number; ttl?: number }[];
   // The room's exits ("doors"): each is one contiguous gap in the edge, listed as the tiles just inside it where
   // an invader steps in (the edge itself is wall in the sim). A raid comes through ONE door.
-  exits: { side: "top" | "bottom" | "left" | "right"; tiles: { x: number; y: number }[] }[];
+  exits: { side: ExitSide; tiles: { x: number; y: number }[] }[];
   hostileDamage: number;   // wealth destroyed by invaders (creeps, spawn drain)
   invadersKilled: number;
   nextInvaderAt: number | null;
@@ -229,6 +274,9 @@ export type World = {
                  kind: "attack" | "repair" }[];
   // hit points for damageable/decaying structures (the repair-sink wall)
   structureHits: Map<string, { hits: number; hitsMax: number }>;
+  // RAMPART DECAY, per rampart like the real game: rampart id -> the tick it next loses RAMPART_DECAY hits.
+  // A rampart built here decays RAMPART_DECAY_TIME ticks after it was finished, then every RAMPART_DECAY_TIME.
+  rampartDecayAt: Map<string, number>;
   // LINKS (2026-11-01): ticks until each link can send again, this tick's
   // send orders (set by the controller before stepWorld, consumed by it), and
   // lifetime counters -- energy that left a link, energy the 3% loss ate.
@@ -530,6 +578,7 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     dead: false,
     towerEvents: [],
     structureHits: new Map(),
+    rampartDecayAt: new Map(),
     linkCooldown: new Map(),
     linkOrders: [],
     linkEvents: [],
@@ -552,6 +601,8 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     if ((st.type === "constructedWall" || st.type === "rampart") && st.hits > 0) {
       const max = defenseHitsMax(st.type, world.controllerLevel);
       world.structureHits.set(st.id, { hits: Math.min(st.hits, max), hitsMax: max });
+      // the export doesn't say where a standing rampart is in its 100-tick decay cycle: start it anywhere
+      if (st.type === "rampart") world.rampartDecayAt.set(st.id, 1 + Math.floor(Math.random() * RAMPART_DECAY_TIME));
     }
   }
 
@@ -631,24 +682,66 @@ export function setInvaderMode(m: InvaderMode): void { invaderMode = m; }
 export const INVADERS_ENERGY_GOAL = 100_000;
 export const INVADER_HITS = 1000;
 export const INVADER_LIFETIME = 1500;
-// Horde grace: ticks before the first wave (default 5000). Dennis, 2026-12-08: earlier raids pressure the colony
-// to build its tower sooner. Set with --invader-grace N (train.ts, branches.ts, server.ts) or INVADER_GRACE=N;
-// the flag also writes the env var so child processes (branch workers) inherit it.
-export let INVADER_GRACE = Math.max(0, Number(process.env.INVADER_GRACE || 5000) || 0);
-/** Applies --invader-grace N / --invader-grace=N and returns argv without the flag and its value. */
-export function applyInvaderGraceArg(argv: string[]): string[] {
-  const i = argv.findIndex(a => a === "--invader-grace" || a.startsWith("--invader-grace="));
-  if (i < 0) return argv;
-  const inline = argv[i].includes("=");
-  const v = inline ? argv[i].split("=")[1] : argv[i + 1];
+// Damage an invader does to a rampart/wall per tick it spends attacking one (a small melee invader: a few
+// ATTACK parts at 30 each). A rampart is born at 1 hit, so it holds only once the tower has raised it.
+export const INVADER_STRUCTURE_DAMAGE = 90;
+// INVADER SETTINGS (Dennis, 2026-12-08). Each has a flag (train.ts, branches.ts, server.ts) and an env var; the
+// flag writes the env var too, so child processes (branch workers) inherit it.
+//   --invader-grace N   INVADER_GRACE  ticks before the first horde wave (default 5000): earlier raids pressure the
+//                                      colony to build its tower sooner
+//   --invader-exits S   INVADER_EXITS  which exits raids use, e.g. "left" or "left,top" (default: every exit). The
+//                                      room above W29S44 walls off our top door, so real raids come from the left
+//   --invader-wave N    INVADER_WAVE   invaders per horde wave (default 2, growing to 4)
+//   --invader-every N   INVADER_EVERY  ticks between horde waves (default 300-500)
+export const EXIT_SIDES = ["top", "bottom", "left", "right"] as const;
+export type ExitSide = typeof EXIT_SIDES[number];
+const envNum = (name: string): number | null => {
+  const v = process.env[name];
   const n = Number(v);
-  if (v === undefined || v === "" || !Number.isFinite(n) || n < 0) {
-    console.error(`--invader-grace needs a tick count (e.g. --invader-grace 1500), got: ${v ?? "nothing"}`);
-    process.exit(1);
+  return v && Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+};
+const parseExits = (v: string | undefined): ExitSide[] | null => {
+  if (!v) return null;
+  const sides = v.split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+  return sides.every(x => (EXIT_SIDES as readonly string[]).includes(x)) && sides.length ? sides as ExitSide[] : null;
+};
+export let INVADER_GRACE = envNum("INVADER_GRACE") ?? 5000;
+export let INVADER_EXITS: ExitSide[] | null = parseExits(process.env.INVADER_EXITS);
+export let INVADER_WAVE: number | null = envNum("INVADER_WAVE");
+export let INVADER_EVERY: number | null = envNum("INVADER_EVERY");
+/** Applies the --invader-* flags (as "--flag N" or "--flag=N") and returns argv without them and their values. */
+export function applyInvaderArgs(argv: string[]): string[] {
+  const flags: Record<string, { env: string; check: (v: string) => boolean; hint: string }> = {
+    "--invader-grace": { env: "INVADER_GRACE", check: v => envNumOk(v), hint: "a tick count, e.g. --invader-grace 1500" },
+    "--invader-exits": { env: "INVADER_EXITS", check: v => parseExits(v) !== null, hint: "exits from top,bottom,left,right, e.g. --invader-exits left" },
+    "--invader-wave":  { env: "INVADER_WAVE",  check: v => envNumOk(v) && Number(v) >= 1, hint: "invaders per wave, e.g. --invader-wave 8" },
+    "--invader-every": { env: "INVADER_EVERY", check: v => envNumOk(v) && Number(v) >= 1, hint: "ticks between waves, e.g. --invader-every 200" },
+  };
+  let out = argv;
+  for (const [name, f] of Object.entries(flags)) {
+    const i = out.findIndex(a => a === name || a.startsWith(name + "="));
+    if (i < 0) continue;
+    const inline = out[i].includes("=");
+    const v = inline ? out[i].slice(name.length + 1) : out[i + 1];
+    if (v === undefined || !f.check(v)) {
+      console.error(`${name} needs ${f.hint}; got: ${v ?? "nothing"}`);
+      process.exit(1);
+    }
+    process.env[f.env] = v;
+    out = out.filter((_, j) => j !== i && (inline || j !== i + 1));
   }
-  INVADER_GRACE = Math.round(n);
-  process.env.INVADER_GRACE = String(INVADER_GRACE);
-  return argv.filter((_, j) => j !== i && (inline || j !== i + 1));
+  INVADER_GRACE = envNum("INVADER_GRACE") ?? 5000;
+  INVADER_EXITS = parseExits(process.env.INVADER_EXITS);
+  INVADER_WAVE = envNum("INVADER_WAVE");
+  INVADER_EVERY = envNum("INVADER_EVERY");
+  return out;
+}
+function envNumOk(v: string): boolean { const n = Number(v); return v !== "" && Number.isFinite(n) && n >= 0; }
+/** One line for the scripts' startup banner. */
+export function describeInvaders(): string {
+  if (process.env.INVADERS === "0") return "no invaders";
+  return `first raid ~tick ${INVADER_GRACE}, exits ${INVADER_EXITS ? INVADER_EXITS.join("+") : "all"}, ` +
+         `${INVADER_WAVE ?? "2-4"} per wave every ${INVADER_EVERY ?? "300-500"} ticks`;
 }
 /** The room's exits from terrain: runs of non-wall edge tiles, one entry per contiguous gap, each listed as the
  *  tiles one step inside (where an invader enters). Corners are wall in every real room. */
@@ -675,8 +768,9 @@ export function findExits(terrain: Uint8Array): World["exits"] {
 /** Puts a raid of `count` invaders into the room through ONE randomly chosen exit, on free tiles just inside it
  *  (the real game: a raid walks in from a neighbouring room). A room with no exits gets no raid. */
 function spawnRaid(world: World, count: number, make: (id: string, x: number, y: number) => World["hostiles"][number]): void {
-  if (!world.exits.length) return;
-  const door = world.exits[Math.floor(Math.random() * world.exits.length)];
+  const doors = INVADER_EXITS ? world.exits.filter(e => INVADER_EXITS!.includes(e.side)) : world.exits;
+  if (!doors.length) return;
+  const door = doors[Math.floor(Math.random() * doors.length)];
   const free = door.tiles.filter(t => world.nav[idx(t.x, t.y)] !== 1 &&
                                       !world.hostiles.some(h => h.x === t.x && h.y === t.y));
   for (let n = 0; n < count && free.length; n++) {
@@ -1281,6 +1375,8 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
             // keeps its 50k cap)
             world.structureHits.set(`built-${site.id}`,
                                     { hits: 1, hitsMax: repairSinkEnabled ? 50000 : defenseHitsMax(site.type, world.controllerLevel) });
+            // a new rampart first decays RAMPART_DECAY_TIME ticks after it is finished (walls never decay)
+            if (site.type === "rampart") world.rampartDecayAt.set(`built-${site.id}`, world.tick + RAMPART_DECAY_TIME);
           }
           if (site.type === "container") {
             world.structureHits.set(`built-${site.id}`, { hits: CONTAINER_HITS, hitsMax: CONTAINER_HITS });
@@ -1430,7 +1526,9 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         const s2 = world.room.structures.find(st => st.id === hid);
         if (!s2) continue;
         if (DEFENSE_TYPES.has(s2.type)) {
+          // a rampart about to decay away is always saved; the learned plan only caps the raising
           if (s2.type === "rampart" && hp.hits <= RAMPART_DECAY && (!dying || hp.hits < dying.hp.hits)) dying = { id: hid, hp, frac };
+          if (hp.hits >= planOf(world).towerRaise) continue;    // the learned plan: the tower raises up to this
           if (!lowestDefense || hp.hits < lowestDefense.hp.hits) lowestDefense = { id: hid, hp, frac };
           continue;
         }
@@ -1505,16 +1603,19 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
     }
   }
 
-  // ramparts decay (300 hits per 100 ticks, the real rule); one at 0 is gone
-  if (containerDecayEnabled && world.tick % RAMPART_DECAY_TIME === 0) {
-    for (const st of [...world.room.structures]) {
-      if (st.type !== "rampart") continue;
-      const hp = world.structureHits.get(st.id);
-      if (!hp) continue;
+  // ramparts decay like the real game: RAMPART_DECAY hits every RAMPART_DECAY_TIME ticks, each on its own clock
+  // (from when it was built); one at 0 hits is gone. Repairing doesn't reset the clock. Walls never decay.
+  if (containerDecayEnabled) {
+    for (const [id, at] of world.rampartDecayAt) {
+      if (world.tick < at) continue;
+      const hp = world.structureHits.get(id);
+      if (!hp) { world.rampartDecayAt.delete(id); continue; }
       hp.hits -= RAMPART_DECAY;
+      world.rampartDecayAt.set(id, at + RAMPART_DECAY_TIME);
       if (hp.hits > 0) continue;
-      world.structureHits.delete(st.id);
-      world.room.structures = world.room.structures.filter(s2 => s2 !== st);
+      world.structureHits.delete(id);
+      world.rampartDecayAt.delete(id);
+      world.room.structures = world.room.structures.filter(s2 => s2.id !== id);
     }
   }
 
@@ -1542,12 +1643,31 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       world.hostiles = world.hostiles.filter(h => h.ttl === undefined || h.ttl > 0);
     } else if (world.nextInvaderAt === null) {
       world.nextInvaderAt = INVADER_GRACE + Math.floor(Math.random() * 400);
-    } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 8) {
-      const waveSize = Math.min(4,
+    } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < Math.max(8, 2 * (INVADER_WAVE ?? 0))) {
+      const waveSize = INVADER_WAVE ?? Math.min(4,
         2 + Math.floor((world.tick - INVADER_GRACE) / 500));
       spawnRaid(world, waveSize, (id, x, y) => ({ id, x, y, hits: 800 }));
-      world.nextInvaderAt = world.tick + 300 + Math.floor(Math.random() * 200);
+      world.nextInvaderAt = world.tick + (INVADER_EVERY ?? 300 + Math.floor(Math.random() * 200));
     }
+    // DEFENSES (Dennis, 2026-12-08: wall off the left exit). The player's ramparts block invaders like walls do
+    // (they were walkable to everyone here, so building them could never pay); a blocked invader slides along the
+    // line looking for a gap, and hits the rampart/wall in its way when there is none. A creep on a rampart can't
+    // be hit until the rampart falls. Structures without hits (novice-zone border walls) can't be damaged.
+    type Structure = World["room"]["structures"][number];
+    const defenseAt = new Map<number, Structure>();
+    if (world.hostiles.length) for (const st of world.room.structures) {
+      if (DEFENSE_TYPES.has(st.type) && world.structureHits.has(st.id)) defenseAt.set(idx(st.x, st.y), st);
+    }
+    const hitDefense = (st: Structure) => {
+      const hp = world.structureHits.get(st.id)!;
+      hp.hits -= INVADER_STRUCTURE_DAMAGE;
+      if (hp.hits > 0) return;
+      world.structureHits.delete(st.id);
+      world.rampartDecayAt.delete(st.id);
+      world.room.structures = world.room.structures.filter(s2 => s2 !== st);
+      defenseAt.delete(idx(st.x, st.y));
+      if (st.type === "constructedWall") world.nav[idx(st.x, st.y)] = 0;
+    };
     for (const h of [...world.hostiles]) {
       let victim = null;
       let bd = Infinity;
@@ -1556,6 +1676,8 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         if (d < bd) { bd = d; victim = c; }
       }
       if (victim && bd <= 1) {
+        const shield = defenseAt.get(idx(victim.x, victim.y));
+        if (shield?.type === "rampart") { hitDefense(shield); continue; }
         world.creeps = world.creeps.filter(c => c !== victim);
         world.hostileDamage += 200;      // a worker creep's rough value
         continue;
@@ -1573,12 +1695,17 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       const tx = victim ? victim.x : sp ? sp.x : h.x;
       const ty = victim ? victim.y : sp ? sp.y : h.y;
       const dx = Math.sign(tx - h.x), dy = Math.sign(ty - h.y);
+      let moved = false, blocker: Structure | undefined;
       for (const [nx, ny] of [[h.x + dx, h.y + dy], [h.x + dx, h.y], [h.x, h.y + dy]]) {
-        if (nx >= 0 && nx < W && ny >= 0 && ny < H && world.nav[idx(nx, ny)] !== 1) {
-          h.x = nx; h.y = ny;
+        if (nx < 0 || nx >= W || ny < 0 || ny >= H || (nx === h.x && ny === h.y)) continue;
+        const def = defenseAt.get(idx(nx, ny));
+        if (def) { blocker ??= def; continue; }
+        if (world.nav[idx(nx, ny)] !== 1) {
+          h.x = nx; h.y = ny; moved = true;
           break;
         }
       }
+      if (!moved && blocker) hitDefense(blocker);
     }
   }
 

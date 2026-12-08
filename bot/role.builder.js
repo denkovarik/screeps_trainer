@@ -20,8 +20,20 @@ module.exports.run = function (creep) {
 
     // Fill from whatever's closest: container, storage, or a source. Working: something about to decay away
     // is repaired first (lib.doUrgentRepair), otherwise build.
+    // (learned defense plan, builderFirst: raise ramparts/walls under builderRaise before building)
     if (creep.memory.filling) lib.macros.refuel(creep);
-    else if (!lib.doUrgentRepair(creep)) lib.macros.build(creep);
+    else if (!lib.doUrgentRepair(creep) && !(lib.DEFENSE.builderFirst && lib.doDefenseRepair(creep))) lib.macros.build(creep);
+    return;
+  }
+
+  // No site: the learned defense plan may have builders raising ramparts/walls (to builderRaise hits).
+  if (lib.defenseTargets(creep.room, lib.DEFENSE.builderRaise).length) {
+    var has = creep.store.getUsedCapacity(RESOURCE_ENERGY);
+    if (has === 0) creep.memory.filling = true;
+    else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) creep.memory.filling = false;
+    if (creep.memory.filling === undefined) creep.memory.filling = has === 0;
+    if (creep.memory.filling) lib.macros.refuel(creep);
+    else if (!lib.doUrgentRepair(creep)) lib.doDefenseRepair(creep);
     return;
   }
 

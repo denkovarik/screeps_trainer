@@ -4,7 +4,8 @@
 // the good ones alive.
 //
 //   npx tsx src/rl/branches.ts rooms/W29S44.live.json [--branches 5] [--rounds 20] [--episodes 20]
-//                              [--ticks 25000] [--no-invaders] [--invader-grace 5000] [--continue]
+//                              [--ticks 25000] [--no-invaders] [--invader-grace 5000]
+//                              [--invader-exits left] [--invader-wave 8] [--invader-every 200] [--continue]
 //
 // Each round, every branch trains --episodes episodes IN PARALLEL (one process per branch, separate cores),
 // then plays one greedy test lap of the full episode length. Then the weakest 40% are replaced by copies of the
@@ -16,10 +17,13 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { applyInvaderGraceArg, INVADER_GRACE } from "../sim/world.js";
+import { describeInvaders } from "../sim/world.js";
+import { describePlan, planFromJSON } from "./defense.js";
+import { applySaved, loadSaved, parseRunArgs } from "./session.js";
 
-// --invader-grace N: first raid at tick N instead of 5000 (workers inherit it through INVADER_GRACE in the env)
-const args = applyInvaderGraceArg(process.argv.slice(2));
+// The shared command line (rl/session.ts): room (default the newest rooms/*.live.json), --ticks N (default
+// 25000), --no-invaders, --invader-grace/-exits/-wave/-every -- applied as env vars, so the workers inherit them
+const { room, ticks: T, rest: args } = parseRunArgs(process.argv.slice(2));
 const flag = (name: string, dflt: number) => {
   const i = args.indexOf(name);
   return i >= 0 ? Number(args[i + 1]) : dflt;
@@ -31,53 +35,47 @@ else await coordinator();
 
 // ---------------------------------------------------------------- one branch, one round (child process)
 async function worker(): Promise<void> {
-  const [, dir, room] = args;
-  const episodes = flag("--episodes", 20), ticks = flag("--ticks", 25000);
+  const dir = args[1];
+  const episodes = flag("--episodes", 20), ticks = T;
   process.env.PLACE_READONLY = "1";            // branches never write the shared placement pools
   const { TrainingRun } = await import("./trainer.js");
-  const { QLearner } = await import("./qlearn.js");
   const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-  const policies: Record<string, InstanceType<typeof QLearner>> = {};
-  for (const [i, key] of ["harvester", "upgrader", "builder", "transporter"].entries()) {
-    const f = path.join(dir, TABLES[i]);
-    if (fs.existsSync(f)) policies[key] = QLearner.fromJSON(JSON.parse(fs.readFileSync(f, "utf8")));
-  }
-  const run: any = new TrainingRun(room, episodes, ticks, policies, state.epsStart, false, false);
-  // Invaders ON like train.ts (setInvadersEnabled honors INVADERS=0 / --no-invaders). Under PLACE_READONLY the
-  // trainer only enables them from the container placer, which never fires in a room with no learned slots --
-  // so branches trained in eternal peace until 2026-12-08.
-  const { setInvadersEnabled } = await import("../sim/world.js");
-  setInvadersEnabled(true);
+  // the branch's saved tables, bodies, build order and defense plan -- the one loader (rl/session.ts)
+  const saved = loadSaved(dir, false);
+  const run: any = new TrainingRun(room, episodes, ticks, saved.policies, state.epsStart, false, false);
+  applySaved(run, saved);
   run.bestEvery = 0;                           // the coordinator runs the test lap
   run.epsilonDecay = Math.pow(Math.max(0.05, state.epsEnd) / Math.max(0.05, state.epsStart), 1 / Math.max(1, episodes));
   for (const q of [run.agent, run.upgrader, run.builder, run.transporter]) q.alpha = state.alpha;
   const pool = path.join(dir, "build_pool.json");
   if (fs.existsSync(pool)) run.buildOrder.pool = JSON.parse(fs.readFileSync(pool, "utf8"));
+  const dpool = path.join(dir, "defense_pool.json");
+  if (fs.existsSync(dpool)) run.defense.loadPool(fs.readFileSync(dpool, "utf8"));
   const bodies = path.join(dir, "bodies.json");
-  if (fs.existsSync(bodies)) run.evolver.pools = JSON.parse(fs.readFileSync(bodies, "utf8"));
   // progress for the coordinator's bar: "@@P <world ticks simulated this round>" on stdout
   let done = 0;
   const report = (n: number) => process.stdout.write(`@@P ${n}\n`);
+  // the trainer's greedy defense-plan laps run inside tick(): count their ticks too
+  const lap = run.greedyScore.bind(run);
+  run.greedyScore = (t: number, cb?: (i: number) => void, plan?: unknown) => {
+    const base = done; const r = lap(t, (i: number) => report(base + i), plan); done += t; report(done); return r;
+  };
   while (!run.finished) { run.tick(); if (++done % 2000 === 0) report(done); }
+  run.greedyScore = lap;
   report(done);
   const score = run.greedyScore(ticks, (i: number) => report(done + i));
   run.saveFinalPolicies(dir);                  // the branch's current tables
-  const order = run.buildOrder.best();
-  if (order) fs.writeFileSync(path.join(dir, "build_order.json"), JSON.stringify({
-    order: order.order.map((k: string) => { const m = k.match(/^(\w+)@(\d+),(\d+)$/)!; return { type: m[1], x: +m[2], y: +m[3] }; }),
-    meanReward: Math.round(order.sum / order.n), episodes: order.n }, null, 1));
+  run.saveStrategy(dir);                       // build order (+ priority) and defense plan, the trainer's writer
   fs.writeFileSync(pool, JSON.stringify(run.buildOrder.pool));
+  fs.writeFileSync(dpool, run.defense.poolToJSON());
   fs.writeFileSync(bodies, JSON.stringify(run.evolver.toJSON()));
   fs.writeFileSync(path.join(dir, "result.json"), JSON.stringify({ score, epsilon: run.epsilon }));
 }
 
 // ---------------------------------------------------------------- the population
 async function coordinator(): Promise<void> {
-  const room = args.find(a => a.endsWith(".json")) ?? "rooms/W29S44.live.json";
-  const N = flag("--branches", 5), R = flag("--rounds", 20), E = flag("--episodes", 20), T = flag("--ticks", 25000);
+  const N = flag("--branches", 5), R = flag("--rounds", 20), E = flag("--episodes", 20);
   const cont = args.includes("--continue");
-  const extra = args.includes("--no-invaders") ? ["--no-invaders"] : [];
-  if (extra.length) process.env.INVADERS = "0";
   const root = path.resolve("runs/branches");
   fs.rmSync(root, { recursive: true, force: true });
   const dirs = Array.from({ length: N }, (_, i) => path.join(root, `b${i + 1}`));
@@ -85,13 +83,13 @@ async function coordinator(): Promise<void> {
   const schedule = (r: number) => Math.max(0.05, eps0 * Math.pow(0.05 / eps0, Math.min(1, r / Math.max(1, R * 0.66))));
   dirs.forEach((d, i) => {
     fs.mkdirSync(d, { recursive: true });
-    if (cont) for (const t of [...TABLES, "bodies.json"]) {
+    if (cont) for (const t of [...TABLES, "bodies.json", "build_order.json", "defense.json"]) {
       if (fs.existsSync(path.join("policies", t))) fs.copyFileSync(path.join("policies", t), path.join(d, t));
     }
     fs.writeFileSync(path.join(d, "state.json"), JSON.stringify({
       alpha: +(0.1 + 0.2 * i / Math.max(1, N - 1)).toFixed(3), jitter: 0.7 + 0.6 * Math.random(), lineage: `b${i + 1}` }));
   });
-  console.log(`branches: ${N} x ${R} rounds x ${E} episodes x ${T} ticks on ${room}${extra.length ? " (no invaders)" : ` (first raid ~tick ${INVADER_GRACE})`}` +
+  console.log(`branches: ${N} x ${R} rounds x ${E} episodes x ${T} ticks on ${room} (${describeInvaders()})` +
               `${cont ? " (from policies/)" : ""}\n`);
   let best = -Infinity;
   const t0 = Date.now();
@@ -100,6 +98,9 @@ async function coordinator(): Promise<void> {
   const startLen = Math.min(10_000, T);
   let perRound = T;
   for (let e = 1; e <= E; e++) perRound += Math.min(T, startLen + 100 * (e - 1));
+  // + the greedy defense-plan laps (trainer.ts DEFENSE_EVAL_EVERY, default every 3rd episode), full length each
+  const evalEvery = Math.max(0, Number(process.env.DEFENSE_EVAL_EVERY || 3) || 0);
+  if (evalEvery > 0) perRound += Math.floor(E / evalEvery) * T;
   const total = perRound * N * R;
   const tty = process.stdout.isTTY;
   const live = new Map<string, number>();       // this round's ticks per branch
@@ -131,7 +132,7 @@ async function coordinator(): Promise<void> {
       fs.writeFileSync(path.join(d, "state.json"), JSON.stringify(s));
     }
     await Promise.all(dirs.map(d => new Promise<void>((resolve, reject) => {
-      const p = spawn("npx", ["tsx", "src/rl/branches.ts", "--worker", d, room, "--episodes", String(E), "--ticks", String(T), ...extra],
+      const p = spawn("npx", ["tsx", "src/rl/branches.ts", "--worker", d, room, "--episodes", String(E), "--ticks", String(T)],
                       { stdio: ["ignore", "pipe", "pipe"], env: process.env });
       let err = "", buf = "";
       p.stdout.on("data", c => {
@@ -150,10 +151,12 @@ async function coordinator(): Promise<void> {
     let note = "";
     if (top.score > best) {
       best = top.score;
-      for (const f of [...TABLES, "build_order.json", "bodies.json"]) {
+      for (const f of [...TABLES, "build_order.json", "defense.json", "bodies.json"]) {
         if (fs.existsSync(path.join(top.d, f))) fs.copyFileSync(path.join(top.d, f), path.join("policies", f));
       }
       note = `  << new best (${path.basename(top.d)}) saved to policies/`;
+      const dj = path.join(top.d, "defense.json");
+      if (fs.existsSync(dj)) note += `\n    defense: ${describePlan(planFromJSON(JSON.parse(fs.readFileSync(dj, "utf8")).plan))}`;
     }
     const mins = ((Date.now() - t0) / 60000).toFixed(1);
     log(`round ${r + 1}/${R} (${mins} min): ` + res.map(x => `${path.basename(x.d)} ${Math.round(x.score)}`).join("  ") +
@@ -162,7 +165,7 @@ async function coordinator(): Promise<void> {
     const k = Math.max(1, Math.floor(N * 0.4));
     if (r < R - 1) for (let i = 0; i < k; i++) {
       const loser = res[res.length - 1 - i], winner = res[i];
-      for (const f of [...TABLES, "build_order.json", "build_pool.json", "bodies.json"]) {
+      for (const f of [...TABLES, "build_order.json", "build_pool.json", "defense.json", "defense_pool.json", "bodies.json"]) {
         if (fs.existsSync(path.join(winner.d, f))) fs.copyFileSync(path.join(winner.d, f), path.join(loser.d, f));
       }
       const alpha = Math.min(0.5, Math.max(0.05, winner.alpha * (Math.random() < 0.5 ? 0.8 : 1.25)));

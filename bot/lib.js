@@ -242,14 +242,26 @@ function doWithdraw(creep) {
 var BUILD_ORDER = [];
 try { BUILD_ORDER = require('buildorder'); } catch (e) { BUILD_ORDER = []; }
 
+// Build priority (buildpriority.js, the trainer's --build-priority): site types finished first, in this order.
+var BUILD_PRIORITY = [];
+try { BUILD_PRIORITY = require('buildpriority'); } catch (e) { BUILD_PRIORITY = []; }
+
+// The site to build: among the first priority type that has an open site (else all sites), the first in the
+// build order, else the nearest. Same rule as the trainer (src/sim/macros.ts "build").
 function pickSite(creep) {
+  var type = null;
+  for (var p = 0; p < BUILD_PRIORITY.length && !type; p++) {
+    if (creep.room.find(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: BUILD_PRIORITY[p] } }).length) type = BUILD_PRIORITY[p];
+  }
   for (var i = 0; i < BUILD_ORDER.length; i++) {
     var o = BUILD_ORDER[i];
+    if (type && o.type !== type) continue;
     var here = creep.room.lookForAt(LOOK_CONSTRUCTION_SITES, o.x, o.y);
     for (var j = 0; j < here.length; j++) {
       if (here[j].structureType === o.type && here[j].my) return here[j];
     }
   }
+  if (type) return creep.pos.findClosestByPath(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: type } });
   return creep.pos.findClosestByPath(FIND_CONSTRUCTION_SITES);
 }
 
@@ -268,13 +280,46 @@ function doRepair(creep) {
   if (!t || t.hits >= t.hitsMax) {
     delete creep.memory.repairId;
     t = creep.pos.findClosestByPath(FIND_STRUCTURES, { filter: function (s) {
-      return s.hits && s.hits < s.hitsMax * 0.8 && s.structureType !== STRUCTURE_WALL;
+      return s.hits && s.hits < s.hitsMax * 0.8 && !isDefense(s);   // ramparts/walls: the defense plan's job
     } });
     if (t) creep.memory.repairId = t.id;
   }
   if (!t) return;
   creep.say('🔧 repair');
   if (creep.repair(t) === ERR_NOT_IN_RANGE) smartMove(creep, t);
+}
+
+// The learned DEFENSE PLAN (defense.js, from the trainer; src/rl/defense.ts): who raises ramparts/walls and how
+// high. builderRaise: builders raise them to this many hits (0 = never); builderFirst: before building sites;
+// towerRaise: the tower raises them to this many hits (at least 10k, null = no cap). Same rules as the sim
+// (src/sim/macros.ts "build", world.ts tower). No file = the default: builders leave them, the tower levels them.
+var DEFENSE = { builderRaise: 0, builderFirst: false, towerRaise: null };
+try { DEFENSE = require('defense'); } catch (e) { /* default plan */ }
+// the tower always repairs defenses: a cap below 10k (an older plan's 0 = never) counts as 10k, as in the trainer
+function capOf(v) { return v === null || v === undefined ? Infinity : Math.max(10000, Number(v) || 0); }
+function isDefense(s) {
+  return s.structureType === STRUCTURE_RAMPART || s.structureType === STRUCTURE_WALL;
+}
+// our ramparts/walls below `cap` hits, lowest first (border walls have no hits and are skipped)
+function defenseTargets(room, cap) {
+  if (!(cap > 0)) return [];
+  var list = room.find(FIND_STRUCTURES, { filter: function (s) {
+    return isDefense(s) && s.hits && s.hits < s.hitsMax && s.hits < cap &&
+      (s.structureType === STRUCTURE_WALL || s.my);
+  } });
+  list.sort(function (a, b) { return a.hits - b.hits; });
+  return list;
+}
+// builder: raise the lowest rampart/wall under the plan's builderRaise (nearest among near-equals). true = acting
+function doDefenseRepair(creep) {
+  var list = defenseTargets(creep.room, DEFENSE.builderRaise);
+  if (!list.length) return false;
+  var low = list[0].hits;
+  var near = list.filter(function (s) { return s.hits <= low + 1000; });
+  var t = creep.pos.findClosestByPath(near) || list[0];
+  creep.say('🛡 raise');
+  if (creep.repair(t) === ERR_NOT_IN_RANGE) smartMove(creep, t);
+  return true;
 }
 
 // Build or repair (same rule as the trainer, src/sim/world.ts REPAIR_FIRST): a road or container below 25%
@@ -299,7 +344,7 @@ function doUrgentRepair(creep) {
 
 function repairNeeded(room) {
   return room.find(FIND_STRUCTURES, { filter: function (s) {
-    return s.hits && s.hits < s.hitsMax * 0.8 && s.structureType !== STRUCTURE_WALL;
+    return s.hits && s.hits < s.hitsMax * 0.8 && !isDefense(s);     // ramparts/walls: the defense plan's job
   } }).length > 0;
 }
 
@@ -670,6 +715,11 @@ module.exports = {
   storedAvail: storedAvail,
   siteExists: siteExists,
   repairNeeded: repairNeeded,
+  DEFENSE: DEFENSE,
+  defenseCap: capOf,
+  isDefense: isDefense,
+  defenseTargets: defenseTargets,
+  doDefenseRepair: doDefenseRepair,
   urgentRepairs: urgentRepairs,
   doUrgentRepair: doUrgentRepair,
   primarySinkFree: primarySinkFree,

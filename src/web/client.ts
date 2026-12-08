@@ -829,17 +829,16 @@ function drawRampart(px: number, py: number, hits?: number, hitsMax?: number) {
   shield();
   ctx.fillStyle = "rgba(10, 50, 30, 0.55)";
   ctx.fill();
-  // shield fill from the bottom = hits fraction
-  ctx.save();
+  // a BUILT rampart always draws whole (Dennis, 2026-12-08: a shield filling up with hits read as construction
+  // progress -- a rampart is finished by one build hit; everything after is repair). Hits show as a number.
+  void frac;
   shield();
-  ctx.clip();
   ctx.fillStyle = "#eafff1";
-  ctx.fillRect(px, bot - (bot - top) * frac, tile, (bot - top) * frac);
-  ctx.restore();
-  shield();
+  ctx.fill();
   ctx.strokeStyle = "#0b3d22";
   ctx.lineWidth = Math.max(1, tile * 0.06);
   ctx.stroke();
+  if (hits !== undefined) drawHitsLabel(px, py, hits);
   ctx.restore();
 }
 
@@ -863,7 +862,28 @@ function drawBuiltWall(px: number, py: number, hits?: number, hitsMax?: number) 
   ctx.moveTo(px + tile / 4, py + tile / 2); ctx.lineTo(px + tile / 4, py + tile);
   ctx.moveTo(px + 3 * tile / 4, py + tile / 2); ctx.lineTo(px + 3 * tile / 4, py + tile);
   ctx.stroke();
-  drawHitsBar(px, py, frac);
+  // no filling bar (it read as a build-progress bar while the wall was being REPAIRED up from 1 hit): a built
+  // wall always draws whole, its hits as a number
+  void frac;
+  if (hits !== undefined) drawHitsLabel(px, py, hits);
+  ctx.restore();
+}
+
+// A built wall/rampart's hits as a compact number on its tile: 281, 4.6k, 30k, 1.2M.
+function drawHitsLabel(px: number, py: number, hits: number) {
+  const text = hits < 1000 ? String(Math.round(hits))
+    : hits < 10_000 ? `${(hits / 1000).toFixed(1)}k`
+    : hits < 1_000_000 ? `${Math.round(hits / 1000)}k`
+    : `${(hits / 1_000_000).toFixed(1)}M`;
+  ctx.save();
+  ctx.font = `bold ${Math.max(7, Math.round(tile * 0.36))}px sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+  ctx.strokeText(text, px + tile / 2, py + tile - 1);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(text, px + tile / 2, py + tile - 1);
   ctx.restore();
 }
 
@@ -1392,6 +1412,16 @@ function draw() {
           Math.abs(c.y - room.controller.y)
         );
         if (dCtrl >= 1 && dCtrl <= 3) drawUpgradeBeam(c.x, c.y, room.controller.x, room.controller.y);
+      }
+      // Repairing (a wall/rampart being raised, a road or container patched): green beam to THAT structure.
+      // (Before 2026-12-08 repairs were labelled "building" and the beam below drew to a nearby site instead,
+      // so a builder raising a finished wall looked like it was building it over and over.)
+      if (c.state === "repairing" && (c.store ?? 0) > 0) {
+        const st = room.structures.find(t => t.id === c.targetId);
+        if (st) {
+          const d = Math.max(Math.abs(c.x - st.x), Math.abs(c.y - st.y));
+          if (d >= 1 && d <= 3) drawUpgradeBeam(c.x, c.y, st.x, st.y, "46, 204, 113");
+        }
       }
       // Building: construction-blue beam to the site being worked.
       if (c.state === "building" && (c.store ?? 0) > 0 && snapshot.sites) {

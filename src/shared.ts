@@ -38,7 +38,7 @@ export type RoomExport = {
 
 export type SimSite = { id: string; type: string; x: number; y: number; progress: number; cost: number };
 
-export type CreepState = "harvesting" | "delivering" | "withdrawing" | "upgrading" | "building";
+export type CreepState = "harvesting" | "delivering" | "withdrawing" | "upgrading" | "building" | "repairing";
 
 export type BodySpec = { work: number; carry: number; move: number };
 

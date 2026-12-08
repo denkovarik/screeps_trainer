@@ -4,17 +4,12 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 import { fileURLToPath } from "node:url";
 
-import fs from "node:fs";
 import type { CreepIntent } from "./shared.js";
-import { NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS } from "./rl/env.js";
-import { QLearner } from "./rl/qlearn.js";
-import { TrainingRun } from "./rl/trainer.js";
+import { GreedyLap, TrainingRun } from "./rl/trainer.js";
 import { ExtractRun } from "./rl/extract.js";
+import { applySaved, loadSaved, parseRunArgs } from "./rl/session.js";
 import { harvesterIntent } from "./sim/harvester.js";
-import { applyInvaderGraceArg, buildSnapshot, INVADER_GRACE, loadWorld, placeSite, stepWorld } from "./sim/world.js";
-
-// --no-invaders: no raids in this run (sets INVADERS=0 before anything reads it)
-if (process.argv.includes("--no-invaders")) process.env.INVADERS = "0";
+import { buildSnapshot, describeInvaders, loadWorld, placeSite, stepWorld } from "./sim/world.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,18 +20,16 @@ const wss = new WebSocketServer({ server, path: "/ws" });
 
 // Room exports live in rooms/ (captured from real servers by
 // Screeps-Agent's scripts/export_room.py). Pick one:
-//   npx tsx src/server.ts [rooms/W3N4.json] [--spawn-empty]
-//   npx tsx src/server.ts [rooms/W3N4.json] --train [--episodes=400] [--tps=100] [--ticks=1600] [--no-invaders]
-//   npx tsx src/server.ts [rooms/W3N4.json] --policy[=policies/harvester_q.json]
-// --train runs Q-learning LIVE in the viewer (sim speed --tps, default 100
-// ticks/sec vs 20 normally), then switches to the learned greedy policy and
-// saves it to policies/harvester_q.json. That live mode is a SPECTACLE —
-// real training happens headless (src/rl/train.ts, <1s); --policy plays a
-// saved Q-table greedily, which is the decoupled train-fast/watch-later path.
-// --train --policy together continue training FROM the saved table.
-// --invader-grace N (or =N): first raid at tick N instead of 5000
-const argv = applyInvaderGraceArg(process.argv.slice(2));
-const roomArg = argv.find(a => a.endsWith(".json") && !a.startsWith("--")) ?? "rooms/W3N4.json";
+//   npx tsx src/server.ts [ROOM.json] --policy[=DIR]           watch the saved policies play (DIR default policies/)
+//   npx tsx src/server.ts [ROOM.json] --train [--episodes=400] [--tps=100]   train LIVE in the viewer
+//   npx tsx src/server.ts [ROOM.json] [--spawn-empty]          the scripted harvester demo
+// The command line is the trainers' (rl/session.ts parseRunArgs): the room (default: the newest
+// rooms/*.live.json), --ticks N (default 25000), --no-invaders, --invader-grace/-exits/-wave/-every.
+// --policy plays exactly what the trainer's test laps score (trainer.ts GreedyLap): the same tables, bodies,
+// build order and defense plan (rl/session.ts loadSaved), the same sim setup, the same stepping.
+// --train runs Q-learning LIVE (sim speed --tps, default 100 ticks/sec vs 20 normally) -- a SPECTACLE; real
+// training is headless (train.ts, branches.ts). --train --policy continues training FROM the saved policies.
+const { room: roomArg, ticks: maxTicks, rest: argv } = parseRunArgs(process.argv.slice(2));
 const spawnStartsFull = !argv.includes("--spawn-empty");
 const trainMode = argv.includes("--train");
 // --extract: the one-number mode (net energy income/tick) -- see rl/extract.ts
@@ -45,42 +38,29 @@ const soloMode = argv.includes("--solo"); // train the harvester alone (flicker 
 const freezeMode = argv.includes("--freeze"); // spawner-only training; harvester plays greedily
 const policyArg = argv.find(a => a === "--policy" || a.startsWith("--policy="));
 const episodes = parseInt(argv.find(a => a.startsWith("--episodes="))?.split("=")[1] ?? "400", 10);
-const maxTicks = parseInt(argv.find(a => a.startsWith("--ticks="))?.split("=")[1] ?? "1600", 10);
 const tps = parseInt(argv.find(a => a.startsWith("--tps="))?.split("=")[1] ?? (trainMode ? "100" : "20"), 10);
 const ROOM_EXPORT_PATH = path.resolve(process.cwd(), roomArg);
 
-const policies: { harvester?: QLearner; upgrader?: QLearner; transporter?: QLearner } = {};
-if (policyArg) {
-  const harvPath = path.resolve(process.cwd(),
-    policyArg.includes("=") ? policyArg.split("=")[1] : "policies/harvester_q.json");
-  policies.harvester = QLearner.fromJSON(JSON.parse(fs.readFileSync(harvPath, "utf8")));
-  console.log(`loaded policy: ${harvPath}`);
-  // Companion tables load if present and shaped right (a table from an
-  // older state-space layout would silently misbehave).
-  const companions: [string, string, number, number][] = [
-    ["upgrader", path.join(path.dirname(harvPath), "upgrader_q.json"), NUM_STATES, UPGRADER_NUM_ACTIONS],
-    ["transporter", path.join(path.dirname(harvPath), "transporter_q.json"), NUM_STATES, TRANSPORTER_NUM_ACTIONS],
-  ];
-  for (const [key, file, states, actions] of companions) {
-    if (!fs.existsSync(file)) continue;
-    const q = QLearner.fromJSON(JSON.parse(fs.readFileSync(file, "utf8")));
-    if (q.numStates === states && q.numActions === actions) {
-      (policies as Record<string, QLearner>)[key] = q;
-      console.log(`loaded policy: ${file}`);
-    } else {
-      console.log(`ignoring ${file}: stale table shape`);
-    }
-  }
-}
+// --policy[=DIR] or --policy=DIR/harvester_q.json: what to start from -- the one loader the trainers use
+const policyDir = !policyArg ? null
+  : policyArg.includes("=") ? ((p: string) => (p.endsWith(".json") ? path.dirname(p) : p))(policyArg.split("=")[1])
+  : "policies";
+const saved = policyDir ? loadSaved(path.resolve(process.cwd(), policyDir)) : null;
 
 // Continuing from saved policies starts with mild exploration (0.3) instead
 // of scrambling everything back to random — keeps the learned progress.
 const run: TrainingRun | ExtractRun | null = extractMode
   ? new ExtractRun(ROOM_EXPORT_PATH, episodes, maxTicks, { resume: true })
-  : trainMode ? new TrainingRun(ROOM_EXPORT_PATH, episodes, maxTicks, policies,
-                                policies.harvester ? 0.3 : 1.0, soloMode, freezeMode)
-  : policies.harvester ? TrainingRun.greedy(ROOM_EXPORT_PATH, policies, maxTicks)
+  : trainMode ? (() => {
+      const r = new TrainingRun(ROOM_EXPORT_PATH, episodes, maxTicks, saved?.policies ?? {},
+                                saved?.policies.harvester ? 0.3 : 1.0, soloMode, freezeMode);
+      if (saved) applySaved(r, saved);
+      return r;
+    })()
+  : saved ? TrainingRun.forReplay(ROOM_EXPORT_PATH, maxTicks, saved)
   : null;
+// a finished (or replay-only) TrainingRun plays through GreedyLap: exactly the trainer's test lap
+let lap: GreedyLap | null = null;
 if (run) {
   run.onEpisodeEnd = (s: { episode: number; epsilon: number; reward: number; delivered: number; upgraded: number }) => {
     if (s.episode % 10 === 0) {
@@ -92,7 +72,8 @@ if (run) {
   if (run instanceof TrainingRun && trainMode && !run.solo) run.autosaveDir = path.resolve(process.cwd(), "policies");
   if (run instanceof TrainingRun) run.onBestCheck = (ep, t) =>
     console.log(`    test lap after ep ${ep}: ${t.score}${t.isBest ? "  << best so far (saved to policies/)" : `  (best ${t.best})`}` +
-                `\n    build order so far: ${run.buildOrder.describe()}`);
+                `\n    build order so far: ${run.buildOrder.describe()}` +
+                `\n    defense plan so far: ${run.defense.describe()}`);
 }
 let policySaved = !trainMode; // only a live TRAINING run saves at the end
 
@@ -187,7 +168,13 @@ setInterval(() => {
 
   let snap;
   if (run) {
-    if (run.finished || showcased(run.episode)) {
+    if (run instanceof TrainingRun && run.finished) {
+      // the policy PLAYING: the trainer's own test lap, lap after lap (a new lap when one ends)
+      for (let i = 0; i < ticksPerInterval; i++) {
+        lap ??= new GreedyLap(run);
+        if (lap.step()) lap = null;
+      }
+    } else if (run.finished || showcased(run.episode)) {
       // watchable: normal throttled ticking
       for (let i = 0; i < ticksPerInterval; i++) run.tick();
     } else {
@@ -244,9 +231,9 @@ setInterval(() => {
   }
 }, Math.floor(1000 / BROADCASTS_PER_SECOND));
 
-const PORT = 5173;
+const PORT = Number(process.env.PORT) || 5173;   // PORT=5174 to run a second viewer beside the first
 server.listen(PORT, () => {
   console.log(`Viewer: http://localhost:${PORT}` +
-              (process.env.INVADERS === "0" ? "  (no invaders)" : `  (first raid ~tick ${INVADER_GRACE})`));
+              `  (${describeInvaders()})`);
 });
 
