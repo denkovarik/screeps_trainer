@@ -11,7 +11,7 @@ import { QLearner } from "./rl/qlearn.js";
 import { TrainingRun } from "./rl/trainer.js";
 import { ExtractRun } from "./rl/extract.js";
 import { harvesterIntent } from "./sim/harvester.js";
-import { buildSnapshot, loadWorld, placeSite, stepWorld } from "./sim/world.js";
+import { applyInvaderGraceArg, buildSnapshot, INVADER_GRACE, loadWorld, placeSite, stepWorld } from "./sim/world.js";
 
 // --no-invaders: no raids in this run (sets INVADERS=0 before anything reads it)
 if (process.argv.includes("--no-invaders")) process.env.INVADERS = "0";
@@ -34,7 +34,8 @@ const wss = new WebSocketServer({ server, path: "/ws" });
 // real training happens headless (src/rl/train.ts, <1s); --policy plays a
 // saved Q-table greedily, which is the decoupled train-fast/watch-later path.
 // --train --policy together continue training FROM the saved table.
-const argv = process.argv.slice(2);
+// --invader-grace N (or =N): first raid at tick N instead of 5000
+const argv = applyInvaderGraceArg(process.argv.slice(2));
 const roomArg = argv.find(a => a.endsWith(".json") && !a.startsWith("--")) ?? "rooms/W3N4.json";
 const spawnStartsFull = !argv.includes("--spawn-empty");
 const trainMode = argv.includes("--train");
@@ -245,6 +246,7 @@ setInterval(() => {
 
 const PORT = 5173;
 server.listen(PORT, () => {
-  console.log(`Viewer: http://localhost:${PORT}`);
+  console.log(`Viewer: http://localhost:${PORT}` +
+              (process.env.INVADERS === "0" ? "  (no invaders)" : `  (first raid ~tick ${INVADER_GRACE})`));
 });
 

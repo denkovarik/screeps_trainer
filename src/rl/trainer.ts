@@ -730,7 +730,7 @@ export class TrainingRun {
   /** One greedy lap on a fixed setup (spawn full, 1 creep, the governor hiring): the creeps' total reward. */
   // ticks: the full episode length by default (Dennis, 2026-12-07): a 3000-tick lap judged only the opening of a
   // 25k-tick game, so the "best" was set at episode 40 and later, better long-game tables could never beat it
-  greedyScore(ticks = this.env.defaultTicks): number {
+  greedyScore(ticks = this.env.defaultTicks, onProgress?: (ticksDone: number) => void): number {
     const saveEpsilon = this.epsilon;
     this.env.reset(ENDGAME);          // the same setup as the end-of-training showcase (no flicker)
     this.env.world.buildOrder = this.buildOrder.choose(this.env.world, false);   // the best order so far
@@ -754,6 +754,7 @@ export class TrainingRun {
       const r = this.env.stepAll(acts);
       for (const v of r.rewards.values()) total += v;   // the creeps' rewards, as the training score sums them
       if (r.done) break;
+      if (onProgress && (i + 1) % 2000 === 0) onProgress(i + 1);
     }
     this.epsilon = saveEpsilon;
     return Math.round(total * 10) / 10;

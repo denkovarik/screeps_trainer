@@ -626,6 +626,25 @@ export function setInvaderMode(m: InvaderMode): void { invaderMode = m; }
 export const INVADERS_ENERGY_GOAL = 100_000;
 export const INVADER_HITS = 1000;
 export const INVADER_LIFETIME = 1500;
+// Horde grace: ticks before the first wave (default 5000). Dennis, 2026-12-08: earlier raids pressure the colony
+// to build its tower sooner. Set with --invader-grace N (train.ts, branches.ts, server.ts) or INVADER_GRACE=N;
+// the flag also writes the env var so child processes (branch workers) inherit it.
+export let INVADER_GRACE = Math.max(0, Number(process.env.INVADER_GRACE || 5000) || 0);
+/** Applies --invader-grace N / --invader-grace=N and returns argv without the flag and its value. */
+export function applyInvaderGraceArg(argv: string[]): string[] {
+  const i = argv.findIndex(a => a === "--invader-grace" || a.startsWith("--invader-grace="));
+  if (i < 0) return argv;
+  const inline = argv[i].includes("=");
+  const v = inline ? argv[i].split("=")[1] : argv[i + 1];
+  const n = Number(v);
+  if (v === undefined || v === "" || !Number.isFinite(n) || n < 0) {
+    console.error(`--invader-grace needs a tick count (e.g. --invader-grace 1500), got: ${v ?? "nothing"}`);
+    process.exit(1);
+  }
+  INVADER_GRACE = Math.round(n);
+  process.env.INVADER_GRACE = String(INVADER_GRACE);
+  return argv.filter((_, j) => j !== i && (inline || j !== i + 1));
+}
 export function rollInvaderGoal(): number { return Math.round(INVADERS_ENERGY_GOAL * (0.75 + Math.random() * 0.75)); }
 // Container decay (the real rule); off by default so the older training
 // modes keep their numbers, on in extraction mode.
@@ -1468,11 +1487,10 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   }
   // invaders: spawn at a random edge, hunt creeps, drain the spawn
   if (invadersEnabled) {
-    // THE HORDE (the human's tuning, 2026-07-25): the colony gets 5000
+    // THE HORDE (the human's tuning, 2026-07-25): the colony gets INVADER_GRACE (default 5000)
     // ticks to establish its economy AND physically build its structures,
     // then waves land for the back half of the 10k-tick episode --
     // growing 2 -> 4 invaders, arriving even while old ones live.
-    const INVADER_GRACE = 5000;
     if (invaderMode === "harvest") {
       if (world.energyMined - world.invaderMinedAt >= world.invaderGoal) {
         world.invaderMinedAt = world.energyMined;

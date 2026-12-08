@@ -18,11 +18,13 @@ import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { writeTables } from "./tables.js";
 import { QLearner } from "./qlearn.js";
 import { ENDGAME, TrainingRun, type Policies } from "./trainer.js";
+import { applyInvaderGraceArg, INVADER_GRACE } from "../sim/world.js";
 
 // --no-invaders: no raids in this run (sets INVADERS=0 before anything reads it)
 if (process.argv.includes("--no-invaders")) process.env.INVADERS = "0";
 
-const args = process.argv.slice(2);
+// --invader-grace N: first raid at tick N instead of 5000
+const args = applyInvaderGraceArg(process.argv.slice(2));
 const roomArg = args.find(a => a.endsWith(".json")) ?? "rooms/W3N4.json";
 const episodes = parseInt(args.find(a => /^\d+$/.test(a)) ?? "300", 10);
 const ticksFlag = args.indexOf("--ticks");
@@ -70,7 +72,8 @@ if (cont && fs.existsSync(bodiesFile)) {
 const saveBodies = () => fs.writeFileSync(bodiesFile, JSON.stringify(run.evolver.toJSON(), null, 1));
 
 console.log(`training ${solo ? "harvester SOLO (flicker on, no spawner)" : "harvester + spawner JOINTLY (no artificial blocking)"}` +
-            `${freeze ? " [harvester FROZEN]" : ""} on ${roomArg}: ${episodes} episodes x up to ${maxTicks} ticks\n`);
+            `${freeze ? " [harvester FROZEN]" : ""} on ${roomArg}: ${episodes} episodes x up to ${maxTicks} ticks` +
+            `${process.env.INVADERS === "0" ? " (no invaders)" : ` (first raid ~tick ${INVADER_GRACE})`}\n`);
 
 // CHECKPOINT QUALITY GATE (2026-07-13, after a mid-training checkpoint
 // shipped an upgrader table with one flipped cell — refuel-at-controller —
