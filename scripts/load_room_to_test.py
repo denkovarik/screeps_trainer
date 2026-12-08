@@ -4,6 +4,7 @@
 Usage:
     python3 scripts/load_room_to_test.py rooms/W29S44.live.json          # W29S44's layout into our test room
     python3 scripts/load_room_to_test.py rooms/W29S44.live.json --into W3N4
+    python3 scripts/load_room_to_test.py rooms/W29S44.live.json --real-name   # as W29S44 itself (added to the map)
     python3 scripts/load_room_to_test.py rooms/W29S44.live.json --dry-run  # print what it would do
     python3 scripts/load_room_to_test.py --restore logs/test_db_backups/db-<time>.json   # undo
 
@@ -59,6 +60,51 @@ def new_id():
     return "%015x" % random.getrandbits(60)
 
 
+def room_xy(name):
+    """The engine's room coordinates (common.roomNameToXY): W0 -> x -1, E0 -> x 0, N0 -> y -1, S0 -> y 0."""
+    import re
+    m = re.match(r"^([WE])(\d+)([NS])(\d+)$", name.upper())
+    x, y = int(m[2]), int(m[4])
+    return (-x - 1 if m[1] == "W" else x), (-y - 1 if m[3] == "N" else y)
+
+
+def xy_room(x, y):
+    return (f"W{-x - 1}" if x < 0 else f"E{x}") + (f"N{-y - 1}" if y < 0 else f"S{y}")
+
+
+def ensure_on_map(api, L, room, terrain):
+    """--real-name: put `room` on the test map under its own name. The engine's world grid (driver
+    runtime/mapgrid.js) is size x size rooms CENTERED ON 0, size = the widest span of all rooms (common.calcWorldSize,
+    max starting at 0); a room outside it crashed every player's code (2026-12-06). So besides the room, add one
+    walled-off "out of borders" PADDING room that stretches the span until the room is inside (and the size even:
+    the grid's keys are -size/2 .. size/2-1). Returns True if the map changed (the server must restart)."""
+    ids = [r["_id"] for r in api.cli_json("storage.db.rooms.find({})")]
+    changed = False
+    if room not in ids:
+        print(f"   adding {room} to the test map")
+        L.cli("storage.db.rooms.insert(%s)" % js({"_id": room, "status": "normal", "active": True}))
+        L.cli("storage.db['rooms.terrain'].insert(%s)" % js({"room": room, "terrain": terrain, "type": "terrain"}))
+        ids.append(room)
+        changed = True
+    x, y = room_xy(room)
+    need = 2 * max(-x, x + 1, -y, y + 1)              # the grid size that holds the room
+    xs, ys = [room_xy(r)[0] for r in ids], [room_xy(r)[1] for r in ids]
+    min_x, max_x, min_y, max_y = min(xs), max(0, max(xs)), min(ys), max(0, max(ys))
+    size = max(max_x - min_x + 1, max_y - min_y + 1)
+    if size >= need and size % 2 == 0:
+        return changed
+    target = max(need, size + (size % 2))
+    py = max_y - target + 1                           # stretch the y span to exactly `target`
+    if py > min_y:                                    # (y already spans more: stretch x instead)
+        pad = xy_room(max_x - target + 1, y)
+    else:
+        pad = xy_room(x, py)
+    print(f"   adding the padding room {pad} (out of borders, all wall): the engine's map grid grows to {target}x{target}")
+    L.cli("storage.db.rooms.insert(%s)" % js({"_id": pad, "status": "out of borders", "active": False}))
+    L.cli("storage.db['rooms.terrain'].insert(%s)" % js({"room": pad, "terrain": "1" * 2500, "type": "terrain"}))
+    return True
+
+
 def js(v):
     return json.dumps(v, separators=(",", ":"))
 
@@ -101,6 +147,8 @@ def main():
     ap = argparse.ArgumentParser(description="Load a room export onto the private test server.")
     ap.add_argument("export", nargs="?", help="a room export, e.g. rooms/W29S44.live.json")
     ap.add_argument("--into", help="the test-server room to load it into (default: the room our account owns there)")
+    ap.add_argument("--real-name", action="store_true",
+                    help="load it as the export's own room (e.g. W29S44), added to the test map")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--restore", metavar="BACKUP", help="put a backed-up database back")
     args = ap.parse_args()
@@ -125,8 +173,11 @@ def main():
     gt = int(api.cli_json("storage.env.get(storage.env.keys.GAMETIME)"))
     # The layout goes INTO a room on the test map: a room off the map (W29S44 on a W0-W10/N0-N10 world) crashes
     # every player's code in the engine's WorldMapGrid (2026-12-06). The bot doesn't care about the room's name.
+    # --real-name: the export's own room, added to the map (ensure_on_map) so the engine can hold it
+    if args.real_name:
+        room = exp["roomName"]
     room = room or cfg.room                        # the test profile's room (W3N4), on the map
-    if not api.cli_json("storage.db.rooms.find({_id:'%s'})" % room):
+    if not args.real_name and not api.cli_json("storage.db.rooms.find({_id:'%s'})" % room):
         sys.exit(f"{room} isn't a room on the test map; pick one with --into (e.g. --into W3N4)")
     print(f"test server {cfg.server}, account {cfg.user}, game time {gt}; loading {exp['roomName']}'s layout "
           f"into {room} from {args.export}")
@@ -141,6 +192,8 @@ def main():
             print(f"   removing {exp['roomName']} (off the test map: it breaks every player's code)")
             L.cli("map.removeRoom('%s')" % exp["roomName"])
             map_changed = True
+        if args.real_name:
+            map_changed = ensure_on_map(api, L, room, exp["terrain"]) or map_changed
         print(f"2. replacing room {room} with {exp['roomName']}'s terrain and objects")
         L.cli("storage.db['rooms.objects'].removeWhere({room:'%s'})" % room)
         L.cli("storage.db['rooms.terrain'].update({room:'%s'},{$set:{terrain:'%s'}})" % (room, exp["terrain"]))

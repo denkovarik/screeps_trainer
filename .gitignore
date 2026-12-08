@@ -32,3 +32,4 @@ logs/
 logs_*.log
 rooms/*.live.*.json
 runs/
+replays/

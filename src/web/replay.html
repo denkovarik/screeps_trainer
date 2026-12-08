@@ -1,0 +1,88 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Room replay</title>
+  <style>
+    :root { --bg:#0e1217; --panel:#151b23; --line:#243040; --text:#d6dde6; --dim:#7d8a99; --accent:#38d6b4; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
+    header { display:flex; align-items:center; gap:14px; padding:12px 20px; border-bottom:1px solid var(--line); }
+    header h1 { font-size:17px; margin:0; font-weight:600; }
+    .badge { font-size:11px; padding:2px 8px; border-radius:10px; background:#1e2a36; color:var(--dim); }
+    .badge.gap { background:#4a1d1d; color:#ff9a8f; }
+    .badge.stale { background:#3d3416; color:#f5d77a; }
+    main { display:flex; gap:20px; padding:16px 20px; justify-content:center; }
+    #roomWrap { position:relative; }
+    canvas { display:block; border:1px solid var(--line); border-radius:8px; background:#0b0f14; }
+    #overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none;
+               font-size:18px; color:#ff9a8f; background:rgba(10,12,16,0.55); border-radius:8px; }
+    #overlay[hidden] { display:none; }
+    aside { width:290px; display:flex; flex-direction:column; gap:12px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+    .card h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); margin:0 0 8px; font-weight:600; }
+    .row { display:flex; justify-content:space-between; padding:2px 0; }
+    .row span:last-child { font-variant-numeric: tabular-nums; }
+    select, button, input[type=file] { background:#1b2430; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 9px; font:inherit; }
+    button { cursor:pointer; min-width:38px; }
+    button:hover { border-color:var(--accent); }
+    #controls { display:flex; align-items:center; gap:8px; padding:0 20px 6px; justify-content:center; }
+    #scrub { width:640px; accent-color:var(--accent); }
+    #gapsBar { position:relative; width:640px; height:4px; margin:0 auto 10px; background:#1b2430; border-radius:2px; }
+    #gapsBar div { position:absolute; top:0; height:4px; background:#e05a4f; border-radius:2px; }
+    .hint { color:var(--dim); font-size:12px; }
+    #drop { border:1px dashed var(--line); border-radius:8px; padding:10px; text-align:center; color:var(--dim); font-size:12px; }
+    #drop.over { border-color:var(--accent); color:var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="title">Room replay</h1>
+    <span class="badge" id="source">no replay loaded</span>
+    <span class="badge" id="state" hidden></span>
+  </header>
+  <main>
+    <div id="roomWrap">
+      <canvas id="room" width="800" height="800"></canvas>
+      <div id="overlay" hidden>no data for this tick</div>
+    </div>
+    <aside>
+      <div class="card">
+        <h2>Replay</h2>
+        <select id="files" style="width:100%"><option value="">choose a downloaded replay…</option></select>
+        <div style="height:8px"></div>
+        <div id="drop">or drop a replay file here / <label style="text-decoration:underline;cursor:pointer">pick one<input id="pick" type="file" accept=".json" hidden></label></div>
+      </div>
+      <div class="card">
+        <h2>Tick</h2>
+        <div class="row"><span>tick</span><span id="tick">–</span></div>
+        <div class="row"><span>range</span><span id="range">–</span></div>
+        <div class="row"><span>gaps</span><span id="gaps">–</span></div>
+      </div>
+      <div class="card">
+        <h2>Room</h2>
+        <div class="row"><span>controller</span><span id="ctrl">–</span></div>
+        <div class="row"><span>energy (spawn + ext.)</span><span id="energy">–</span></div>
+        <div class="row"><span>creeps</span><span id="creeps">–</span></div>
+        <div class="row"><span>hostiles</span><span id="hostiles">–</span></div>
+        <div class="row"><span>construction sites</span><span id="sites">–</span></div>
+      </div>
+      <div class="card hint">
+        Space play/pause · ←/→ step (Shift: 100) · Home/End · +/− speed · Q quality (<span id="quality"></span>)
+      </div>
+    </aside>
+  </main>
+  <div id="controls">
+    <button id="play">▶</button>
+    <button id="back" title="step back">⏮</button>
+    <button id="fwd" title="step forward">⏭</button>
+    <input id="scrub" type="range" min="0" max="0" value="0" />
+    <select id="speed">
+      <option value="1">1 tick/s</option><option value="3">3/s</option><option value="5" selected>5/s</option>
+      <option value="10">10/s</option><option value="20">20/s</option><option value="50">50/s</option><option value="100">100/s</option>
+    </select>
+  </div>
+  <div id="gapsBar"></div>
+  <script type="module" src="/replayPage.js"></script>
+</body>
+</html>

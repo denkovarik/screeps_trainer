@@ -1,6 +1,7 @@
 import express from "express";
 import http from "node:http";
 import path from "node:path";
+import fs from "node:fs";
 import { WebSocketServer } from "ws";
 import { fileURLToPath } from "node:url";
 
@@ -109,6 +110,30 @@ app.get("/client.js", (_req, res) => {
       );
     }
   });
+});
+
+// The shared room renderer's modules (dist/web/render/*.js), imported by client.js as ./render/... -- the same
+// files every room viewer loads (src/web/render/renderer.ts).
+app.use("/render", express.static(path.resolve(process.cwd(), "dist", "web", "render")));
+
+// The replay viewer (/replay?file=...): plays room replays saved by scripts/download_replay.py into replays/,
+// through the same shared renderer.
+const REPLAYS_DIR = path.resolve(process.cwd(), "replays");
+app.get("/replay", (_req, res) => res.sendFile(path.join(__dirname, "web", "replay.html")));
+app.get("/replayPage.js", (_req, res) => {
+  res.sendFile(path.resolve(process.cwd(), "dist", "web", "replayPage.js"), (err) => {
+    if (err) res.status(500).send("replayPage.js not found. Run `npm run build` once.");
+  });
+});
+app.use("/replays", express.static(REPLAYS_DIR));
+app.get("/api/replays", (_req, res) => {
+  let names: string[] = [];
+  try { names = fs.readdirSync(REPLAYS_DIR).filter(n => n.endsWith(".json")); } catch { /* no folder yet */ }
+  const list = names.map(name => {
+    const st = fs.statSync(path.join(REPLAYS_DIR, name));
+    return { name, mb: st.size / 1e6, mtime: st.mtimeMs };
+  }).sort((a, b) => b.mtime - a.mtime);
+  res.json(list);
 });
 
 // A live snapshot (export_room.py --live) starts PAUSED in the scripted viewer, so its creeps can't age out

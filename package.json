@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/server.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/bundle_render.mjs",
     "start": "node dist/server.js"
   },
   "dependencies": {
