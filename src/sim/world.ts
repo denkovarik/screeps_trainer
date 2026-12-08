@@ -210,6 +210,9 @@ export type World = {
   // Invader combat (tower-placement training pressure): hostiles walk in
   // from the room edge like the real game's invaders.
   hostiles: { id: string; x: number; y: number; hits: number; ttl?: number }[];
+  // The room's exits ("doors"): each is one contiguous gap in the edge, listed as the tiles just inside it where
+  // an invader steps in (the edge itself is wall in the sim). A raid comes through ONE door.
+  exits: { side: "top" | "bottom" | "left" | "right"; tiles: { x: number; y: number }[] }[];
   hostileDamage: number;   // wealth destroyed by invaders (creeps, spawn drain)
   invadersKilled: number;
   nextInvaderAt: number | null;
@@ -342,6 +345,7 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
   // The room's edge tiles are EXITS in the real game: stepping on one moves the creep into the next room
   // (Dennis, 2026-12-07: upgraders dodged each other along the top edge of the corridor and ended up lost next
   // door). The sim has no next room, so it treats the edge as wall and creeps learn routes that stay inside.
+  const exits = findExits(terrain);
   for (let k = 0; k < 50; k++) {
     nav[idx(k, 0)] = 1; nav[idx(k, 49)] = 1; nav[idx(0, k)] = 1; nav[idx(49, k)] = 1;
   }
@@ -515,6 +519,7 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     ruinDecayAt,
     primaryStarvedTicks: 0,
     hostiles: [],
+    exits,
     hostileDamage: 0,
     invadersKilled: 0,
     nextInvaderAt: null,
@@ -644,6 +649,40 @@ export function applyInvaderGraceArg(argv: string[]): string[] {
   INVADER_GRACE = Math.round(n);
   process.env.INVADER_GRACE = String(INVADER_GRACE);
   return argv.filter((_, j) => j !== i && (inline || j !== i + 1));
+}
+/** The room's exits from terrain: runs of non-wall edge tiles, one entry per contiguous gap, each listed as the
+ *  tiles one step inside (where an invader enters). Corners are wall in every real room. */
+export function findExits(terrain: Uint8Array): World["exits"] {
+  const exits: World["exits"] = [];
+  const sides: [World["exits"][number]["side"], (k: number) => [number, number], (k: number) => [number, number]][] = [
+    ["top",    k => [k, 0],  k => [k, 1]],
+    ["bottom", k => [k, 49], k => [k, 48]],
+    ["left",   k => [0, k],  k => [1, k]],
+    ["right",  k => [49, k], k => [48, k]],
+  ];
+  for (const [side, edge, inner] of sides) {
+    let run: { x: number; y: number }[] = [];
+    for (let k = 1; k <= 49; k++) {
+      const [ex, ey] = edge(k);
+      const open = k < 49 && terrain[idx(ex, ey)] !== 1;
+      if (open) { const [ix, iy] = inner(k); if (terrain[idx(ix, iy)] !== 1) run.push({ x: ix, y: iy }); }
+      else if (run.length) { exits.push({ side, tiles: run }); run = []; }
+    }
+  }
+  return exits;
+}
+
+/** Puts a raid of `count` invaders into the room through ONE randomly chosen exit, on free tiles just inside it
+ *  (the real game: a raid walks in from a neighbouring room). A room with no exits gets no raid. */
+function spawnRaid(world: World, count: number, make: (id: string, x: number, y: number) => World["hostiles"][number]): void {
+  if (!world.exits.length) return;
+  const door = world.exits[Math.floor(Math.random() * world.exits.length)];
+  const free = door.tiles.filter(t => world.nav[idx(t.x, t.y)] !== 1 &&
+                                      !world.hostiles.some(h => h.x === t.x && h.y === t.y));
+  for (let n = 0; n < count && free.length; n++) {
+    const t = free.splice(Math.floor(Math.random() * free.length), 1)[0];
+    world.hostiles.push(make(`inv-${world.tick}-${n}`, t.x, t.y));
+  }
 }
 export function rollInvaderGoal(): number { return Math.round(INVADERS_ENERGY_GOAL * (0.75 + Math.random() * 0.75)); }
 // Container decay (the real rule); off by default so the older training
@@ -1485,7 +1524,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       hp.hits = Math.max(0, hp.hits - 20);
     }
   }
-  // invaders: spawn at a random edge, hunt creeps, drain the spawn
+  // invaders: walk in through one of the room's exits, hunt creeps, drain the spawn
   if (invadersEnabled) {
     // THE HORDE (the human's tuning, 2026-07-25): the colony gets INVADER_GRACE (default 5000)
     // ticks to establish its economy AND physically build its structures,
@@ -1497,17 +1536,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         world.invaderGoal = rollInvaderGoal();
         world.raids++;
         const raidSize = 1 + Math.floor(Math.random() * 3);
-        for (let n = 0; n < raidSize; n++) {
-          for (let tries = 0; tries < 100; tries++) {
-            const side = Math.floor(Math.random() * 4);
-            const x = side === 0 ? 1 : side === 1 ? 48 : 1 + Math.floor(Math.random() * 47);
-            const y = side === 2 ? 1 : side === 3 ? 48 : 1 + Math.floor(Math.random() * 47);
-            if (world.nav[idx(x, y)] !== 1) {
-              world.hostiles.push({ id: `inv-${world.tick}-${n}`, x, y, hits: INVADER_HITS, ttl: INVADER_LIFETIME });
-              break;
-            }
-          }
-        }
+        spawnRaid(world, raidSize, (id, x, y) => ({ id, x, y, hits: INVADER_HITS, ttl: INVADER_LIFETIME }));
       }
       for (const h of world.hostiles) if (h.ttl !== undefined) h.ttl--;
       world.hostiles = world.hostiles.filter(h => h.ttl === undefined || h.ttl > 0);
@@ -1516,17 +1545,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
     } else if (world.tick >= world.nextInvaderAt && world.hostiles.length < 8) {
       const waveSize = Math.min(4,
         2 + Math.floor((world.tick - INVADER_GRACE) / 500));
-      for (let n = 0; n < waveSize; n++) {
-        for (let tries = 0; tries < 100; tries++) {
-          const side = Math.floor(Math.random() * 4);
-          const x = side === 0 ? 1 : side === 1 ? 48 : 1 + Math.floor(Math.random() * 47);
-          const y = side === 2 ? 1 : side === 3 ? 48 : 1 + Math.floor(Math.random() * 47);
-          if (world.nav[idx(x, y)] !== 1) {
-            world.hostiles.push({ id: `inv-${world.tick}-${n}`, x, y, hits: 800 });
-            break;
-          }
-        }
-      }
+      spawnRaid(world, waveSize, (id, x, y) => ({ id, x, y, hits: 800 }));
       world.nextInvaderAt = world.tick + 300 + Math.floor(Math.random() * 200);
     }
     for (const h of [...world.hostiles]) {
