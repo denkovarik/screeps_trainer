@@ -9,9 +9,9 @@
 // Each creep sees its own state and earns its own reward; crowding around
 // sources is real (creeps exclude each other), so with enough creeps the
 // congestion training comes from the swarm itself.
-import { haulableEnergy, balanceError, BUILDER_ACTIONS, buffers, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import { haulableEnergy, balanceError, BUILDER_ACTIONS, buffers, GENERAL_ACTIONS, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
 import {
-  BODY_MENU, CREEP_LIFESPAN, loadWorld, stepWorld, trySpawnCreep,
+  BODY_MENU, CREEP_LIFESPAN, loadWorld, repairTargets, stepWorld, trySpawnCreep,
   UPGRADE_RANGE, type World,
 } from "../sim/world.js";
 import type { BodySpec, CreepIntent, CreepRole, SimCreep } from "../shared.js";
@@ -104,7 +104,32 @@ export const UPGRADER_NUM_ACTIONS = UPGRADER_ACTIONS.length; // 2 (refuel/upgrad
 export const BUILDER_NUM_ACTIONS = BUILDER_ACTIONS.length;   // 4
 export const TRANSPORTER_NUM_ACTIONS = TRANSPORTER_ACTIONS.length; // 3 (loadup/fill/balance)
 
+// GENERALIST MODE (--generalist, or GENERALIST=1 so child processes inherit it): one shared body-aware table
+// for every creep instead of one table per role. Off by default: the deployed bot is the per-role design.
+export let GENERALIST = process.env.GENERALIST === "1";
+export function setGeneralist(v: boolean): void { GENERALIST = v; if (v) process.env.GENERALIST = "1"; }
+// state: carry (3) x body profile (4: no WORK / carry-heavy / mixed / work-heavy) x a primary sink needs energy (2)
+// x energy to haul (2) x work to do -- a site, or something decaying to repair (2) x within upgrade range (2)
+export const GENERAL_NUM_STATES = 3 * 4 * 2 * 2 * 2 * 2;   // 192
+export const GENERAL_NUM_ACTIONS = GENERAL_ACTIONS.length; // 8
+/** The body profile the generalist state carries: 0 no WORK (can't harvest/build/upgrade), then by the WORK share of
+ *  the WORK+CARRY parts: 1 carry-heavy (< 0.4), 2 mixed (< 0.65), 3 work-heavy. */
+export function bodyProfile(b: { work: number; carry: number }): number {
+  if (b.work <= 0) return 0;
+  const f = b.work / Math.max(1, b.work + b.carry);
+  return f < 0.4 ? 1 : f < 0.65 ? 2 : 3;
+}
+export type LifeRecord = {
+  id: string; role: CreepRole; body: BodySpec; born: number; ticks: number;
+  acts: Record<string, number>;      // ticks per macro chosen
+  moved: number; fillSum: number;    // ticks it moved; summed fill fraction (mean = fillSum / ticks)
+  mined: number; upgraded: number; built: number; delivered: Record<string, number>;
+  died: boolean;                     // false: the episode ended first
+};
+export const BODY_PROFILE_NAMES = ["noWORK", "carry-heavy", "mixed", "work-heavy"];
+
 export function vocabFor(role: CreepRole) {
+  if (GENERALIST) return GENERAL_ACTIONS;
   return role === "harvester" ? HARVESTER_ACTIONS
     : role === "upgrader" ? UPGRADER_ACTIONS
     : role === "transporter" ? TRANSPORTER_ACTIONS
@@ -118,7 +143,12 @@ export function vocabFor(role: CreepRole) {
 const SPEND_ACTIONS = new Set(["deliver", "upgrade", "build", "fill", "balance"]);
 const GAIN_ACTIONS = new Set(["harvest", "withdraw", "refuel", "loadup"]);
 
+// Body masking: harvesting, building and upgrading need a WORK part; refuel may pick a source, so it does too
+// (a WORK-less creep gathers with loadup). Every creep the sim spawns has CARRY, so nothing masks on that.
+const WORK_ACTIONS = new Set(["harvest", "build", "upgrade", "refuel"]);
+
 export function isValidAction(creep: SimCreep, action: string): boolean {
+  if (WORK_ACTIONS.has(action) && creep.body && creep.body.work <= 0) return false;
   if (SPEND_ACTIONS.has(action)) return creep.store > 0;
   if (GAIN_ACTIONS.has(action)) return creep.store < creep.storeCapacity;
   return true;
@@ -227,7 +257,22 @@ export class HarvesterEnv {
     this.reset({});
   }
 
+  // ------------------------------------------------------------ LIFE RECORDS (niche discovery, rl/niches.ts)
+  // With recordLives on, every creep's life is summarized as it is lived: its body, how many ticks it spent on
+  // each macro, how often it moved, how full it ran, what it produced. A life ends when the creep dies (died) or
+  // the episode resets (cut short). The niche report clusters these BEHAVIOR FINGERPRINTS to find the colony's
+  // niches without being told what they are.
+  recordLives = false;
+  lives: LifeRecord[] = [];
+  private living = new Map<string, LifeRecord>();
+  /** Close the lives still running (episode over) into `lives`. */
+  flushLives(): void {
+    for (const r of this.living.values()) this.lives.push(r);
+    this.living.clear();
+  }
+
   reset(opts: ResetOptions): number {
+    this.flushLives();
     this.maxTicks = opts.ticks ?? this.defaultTicks;
     this.world = loadWorld(this.roomPath, {
       spawnStartsFull: opts.spawnStartsFull ?? false,
@@ -299,7 +344,28 @@ export class HarvesterEnv {
     return false;
   }
 
+  // the room-wide generalist bits, computed once per tick (every creep reads them)
+  private roomBitsAt = -1;
+  private roomBits = { sink: 0, haul: 0, work: 0 };
+  generalState(creep: SimCreep): number {
+    const w = this.world;
+    if (this.roomBitsAt !== w.tick) {
+      this.roomBitsAt = w.tick;
+      this.roomBits = {
+        sink: primarySinkFree(w) ? 1 : 0,
+        haul: haulableEnergy(w) ? 1 : 0,
+        work: w.constructionSites.length > 0 || repairTargets(w, false).length > 0 ? 1 : 0,
+      };
+    }
+    const carry = creep.store === 0 ? 0 : creep.store < creep.storeCapacity ? 1 : 2;
+    const ctrl = w.room.controller;
+    const at = Math.max(Math.abs(creep.x - ctrl.x), Math.abs(creep.y - ctrl.y)) <= UPGRADE_RANGE ? 1 : 0;
+    const { sink, haul, work } = this.roomBits;
+    return ((((carry * 4 + bodyProfile(creep.body)) * 2 + sink) * 2 + haul) * 2 + work) * 2 + at;
+  }
+
   stateOf(creep: SimCreep, roleOverride?: CreepRole): number {
+    if (GENERALIST && !roleOverride) return this.generalState(creep);
     const role = roleOverride ?? creep.role;
     const ctrl = this.world.room.controller;
     const carry = creep.store === 0 ? 0 : creep.store < creep.storeCapacity ? 1 : 2;
@@ -432,13 +498,16 @@ export class HarvesterEnv {
       this.idleStreak.set(c.id, streak);
 
       const movable = c.store > 0 || bufferStock;
-      const starve = c.role === "transporter" && movable
+      // the hauler shaping below: transporters by role, or in generalist mode every WORK-less body (the same
+      // creeps today -- only transporters are bred without WORK -- but keyed on the body, not a label)
+      const hauler = GENERALIST ? c.body.work <= 0 : c.role === "transporter";
+      const starve = hauler && movable
         ? STARVE_PENALTY * starvedWeight : 0;
-      const topoff = c.role === "transporter" && movable
+      const topoff = hauler && movable
         ? TOWER_TOPOFF_PENALTY * this.towerDeficitFrac() : 0;
-      const unbalance = c.role === "transporter" && movable
+      const unbalance = hauler && movable
         ? BALANCE_PENALTY * balanceErr : 0;
-      const mileage = c.role === "transporter" && moved ? TRANSPORT_MOVE_COST : 0;
+      const mileage = hauler && moved ? TRANSPORT_MOVE_COST : 0;
       // Idling OUT OF THE WAY is free (Dennis, 2026-07-12): the idle
       // penalty exists because parked creeps clog paths — a creep parked
       // off the work tiles isn't clogging anything. Hoarding stays priced:
@@ -454,10 +523,33 @@ export class HarvesterEnv {
         park = wasInWay && !inWay ? PARK_BONUS : -PARK_BONUS;
       }
       this.prevInWay.set(c.id, inWay);
+      if (this.recordLives) {
+        const a = actions.get(c.id);
+        if (a !== undefined) {
+          let rec = this.living.get(c.id);
+          if (!rec) {
+            rec = { id: c.id, role: c.role, body: { ...c.body }, born: this.world.tick, ticks: 0, acts: {}, moved: 0,
+                    fillSum: 0, mined: 0, upgraded: 0, delivered: {}, built: 0, died: false };
+            this.living.set(c.id, rec);
+          }
+          const name = vocabFor(c.role)[a] ?? String(a);
+          rec.ticks++;
+          rec.acts[name] = (rec.acts[name] ?? 0) + 1;
+          if (moved) rec.moved++;
+          rec.fillSum += c.storeCapacity > 0 ? c.store / c.storeCapacity : 0;
+          rec.mined = c.mined; rec.upgraded = c.upgraded; rec.built = c.deliveredBy.construction ?? 0;
+          rec.delivered = { ...c.deliveredBy };
+        }
+      }
       rewards.set(c.id,
         earned - TICK_PENALTY - starve - topoff - unbalance - mileage + park -
         (clogging ? IDLE_PENALTY : 0) -
         (streak > IDLE_GRACE && c.store > 0 ? HOARD_PENALTY : 0));
+    }
+
+    if (this.recordLives && this.living.size) {
+      const alive = new Set(this.world.creeps.map(c => c.id));
+      for (const [id, r] of this.living) if (!alive.has(id)) { r.died = true; this.lives.push(r); this.living.delete(id); }
     }
 
     // The governor's reward is the change in COLONY NET WORTH. Spawning is

@@ -25,6 +25,11 @@ export const BUILDER_ACTIONS: MacroAction[] = ["refuel", "build", "deliver", "up
 // FILL the spawn -> extension -> tower ladder, BALANCE into the emptiest
 // buffer. WHEN to do which is learned (q.transporter).
 export const TRANSPORTER_ACTIONS: MacroAction[] = ["loadup", "fill", "balance"];
+// THE GENERALIST VOCABULARY (Dennis, 2026-12-09: "allowed to specialize ... while general enough to pick up other
+// work when needed"): with --generalist every creep chooses from ALL the colony's macros through ONE shared,
+// body-aware table; its body decides which are physically possible (rl/env.ts isValidAction), its state
+// carries its body profile, so specialization is learned rather than assigned at spawn.
+export const GENERAL_ACTIONS: MacroAction[] = ["harvest", "refuel", "loadup", "fill", "deliver", "balance", "build", "upgrade"];
 export const BUFFER_TYPES = ["container", "storage"];
 export const PRIMARY_SINKS = ["spawn", "extension", "tower"];
 

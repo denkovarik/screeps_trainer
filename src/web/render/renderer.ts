@@ -9,7 +9,7 @@
 //         drawn at the screen's full pixel density (sharp on high-DPI screens)
 // Pick with ?quality=low|high in the URL or the Q key (remembered per browser); default high.
 import { CONTROLLER_NEXT, normalizeFrame, type ActionKind, type RoomFrame } from "./frame.js";
-import { drawCreepHigh, drawRampartOverlay, drawRoadNetwork, drawSourceHigh, paintTerrainHigh } from "./look.js";
+import { drawCreepHigh, drawRampartOverlay, drawRoadNetwork, drawSourceHigh, drawWallHigh, paintTerrainHigh } from "./look.js";
 
 export const ROOM_W = 50;
 export const ROOM_H = 50;
@@ -66,7 +66,10 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
     canvas.style.width = `${logicalW}px`; canvas.style.height = `${logicalH}px`;
   }
   function applyScale() {
-    scale = quality === "high" ? Math.min(3, Math.max(1, window.devicePixelRatio || 1)) : 1;
+    // high: as many backing pixels as the canvas covers on screen (a 750-wide canvas stretched to 1100 CSS px
+    // on a 2x screen draws at ~2.9x), so it stays sharp when a page scales it up
+    const shownW = canvas.getBoundingClientRect().width || logicalW;
+    scale = quality === "high" ? Math.min(4, Math.max(1, (window.devicePixelRatio || 1) * shownW / logicalW)) : 1;
     const bw = Math.round(logicalW * scale), bh = Math.round(logicalH * scale);
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
@@ -88,6 +91,11 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
     lastDrawAt = 0;
   }
   applyScale();
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => { const before = scale; applyScale(); if (scale !== before) { terrainCache = null; lastDrawAt = 0; } }, 200);
+  });
   if (opts.keys ?? true) {
     window.addEventListener("keydown", (e) => {
       const t = e.target as HTMLElement | null;
@@ -131,6 +139,7 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
   let lastTick = -1, frameAt = 0, interval = 500;
   let from = new Map<string, { x: number; y: number }>();
   const shown = new Map<string, { x: number; y: number }>();
+  const facing = new Map<string, number>();   // radians, the way each creep last moved (default: down)
   function glidePos(id: string, x: number, y: number, now: number) {
     const p = from.get(id);
     if (quality !== "high" || !p) return { x, y };
@@ -745,7 +754,14 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
       lastTick = f.tick; frameAt = now;
     }
     shown.clear();
-    for (const c of f.creeps) shown.set(c.id, glidePos(c.id, c.x, c.y, now));
+    for (const c of f.creeps) {
+      shown.set(c.id, glidePos(c.id, c.x, c.y, now));
+      const p = from.get(c.id);
+      if (p && (p.x !== c.x || p.y !== c.y) && Math.max(Math.abs(p.x - c.x), Math.abs(p.y - c.y)) <= 4) {
+        const want = Math.atan2(c.y - p.y, c.x - p.x);
+        if (Math.abs(c.x - p.x) + Math.abs(c.y - p.y) > 0.3) facing.set(c.id, want);
+      }
+    }
     const pos = (c: { id: string; x: number; y: number }) => shown.get(c.id) ?? c;
 
     // terrain (cached), then exits (part of the high terrain)
@@ -880,6 +896,10 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
       if (st.hits !== undefined && st.hits > defenseMax) defenseMax = st.hits;
     }
 
+    // built walls by tile, so high-quality masonry joins its neighbors
+    const wallAt = new Set<string>();
+    for (const st of f.structures) if (st.type === "constructedWall" && st.hits !== undefined) wallAt.add(`${st.x},${st.y}`);
+
     // structures (energy/hits from the frame)
     for (const st of f.structures) {
       if (high && (st.type === "road" || st.type === "rampart")) continue;   // the road network / shield overlay
@@ -960,6 +980,9 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
           // the game's novice-zone walls export without hits -- not the
           // player's; they read as terrain with a faint hatch
           if (st.hits === undefined) drawNoviceWall(px, py);
+          else if (high) drawWallHigh(ctx, tile, st.x, st.y, Math.sqrt(st.hits / defenseMax), {
+            n: wallAt.has(`${st.x},${st.y - 1}`), e: wallAt.has(`${st.x + 1},${st.y}`),
+            s: wallAt.has(`${st.x},${st.y + 1}`), w: wallAt.has(`${st.x - 1},${st.y}`) });
           else drawBuiltWall(px, py, st.hits, defenseMax);
           break;
 
@@ -986,7 +1009,7 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
       const p = pos(c);
       if (c.action) drawUpgradeBeam(p.x, p.y, c.action.x, c.action.y, ACTION_RGB[c.action.kind] ?? "220, 220, 220");
       if (showRoutes && c.route) drawHaulLine(p.x, p.y, c.route.x, c.route.y);
-      if (high) { drawCreepHigh(ctx, tile, p.x * tile + tile / 2, p.y * tile + tile / 2, c); continue; }
+      if (high) { drawCreepHigh(ctx, tile, p.x * tile + tile / 2, p.y * tile + tile / 2, c, facing.get(c.id) ?? (c.hostile ? -Math.PI / 2 : Math.PI / 2)); continue; }
       const b = c.body;
       const parts = b ? (b.work ?? 0) + (b.carry ?? 0) + (b.move ?? 0) : 3;
       const scale = Math.min(1.15, 0.85 + parts * 0.05);
@@ -998,7 +1021,6 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
       for (const st of f.structures) {
         if (st.type !== "rampart") continue;
         drawRampartOverlay(ctx, tile, st.x, st.y, st.hits !== undefined ? Math.sqrt(st.hits / defenseMax) : 1);
-        if (st.hits !== undefined) drawHitsLabel(st.x * tile, st.y * tile, st.hits);
       }
     }
 

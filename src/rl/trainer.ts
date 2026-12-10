@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  BUILDER_NUM_ACTIONS, HarvesterEnv, NUM_ACTIONS, NUM_STATES,
+  BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, GENERALIST, HarvesterEnv, NUM_ACTIONS, NUM_STATES,
   TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, bestValid, isValidAction,
   stateNames, vocabFor, type ResetOptions,
 } from "./env.js";
@@ -84,6 +84,9 @@ const ROUND_EXPLORING: Record<string, number[]> =
 const ROUND_TARGET: Record<string, number> =
   Object.fromEntries(Object.entries(ROUND_DEFS).map(([k, v]) => [k, v.target]));
 
+/** Table files, in TrainingRun.allTables() order (general_q.json only in --generalist mode). */
+export const TABLE_FILES = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json", "general_q.json"];
+
 export type EpisodeStats = {
   episode: number;
   epsilon: number;
@@ -111,6 +114,7 @@ export type Policies = {
   upgrader?: QLearner;
   builder?: QLearner;
   transporter?: QLearner;
+  general?: QLearner;      // --generalist: the one shared body-aware table every creep plays
 };
 
 type Option = {
@@ -131,6 +135,7 @@ export class TrainingRun {
   readonly upgrader: QLearner;     // the upgrader class
   readonly builder: QLearner;      // the builder class (scripted at runtime)
   readonly transporter: QLearner;  // the transporter class (learned)
+  readonly general: QLearner;      // --generalist: every creep, any macro its body allows (env.ts GENERAL_*)
   readonly episodes: number;
 
   epsilon: number;
@@ -378,6 +383,7 @@ export class TrainingRun {
     this.upgrader = policies.upgrader ?? new QLearner(NUM_STATES, UPGRADER_NUM_ACTIONS);
     this.builder = policies.builder ?? new QLearner(NUM_STATES, BUILDER_NUM_ACTIONS);
     this.transporter = policies.transporter ?? new QLearner(NUM_STATES, TRANSPORTER_NUM_ACTIONS);
+    this.general = policies.general ?? new QLearner(GENERAL_NUM_STATES, GENERAL_NUM_ACTIONS);
     this.episodes = episodes;
     this.epsilon = epsilon0;
     // Decay so epsilon lands near epsilonMin around 2/3 through the run.
@@ -443,17 +449,18 @@ export class TrainingRun {
 
     const harvestersLearn = exploring && !this.freezeHarvester;
     // Which table runs a creep, and whether that table is learning.
-    const agentFor = (role: string) => role === "harvester" ? this.agent
+    const agentFor = (role: string) => GENERALIST ? this.general
+      : role === "harvester" ? this.agent
       : role === "upgrader" ? this.upgrader
       : role === "transporter" ? this.transporter
       : this.builder;
-    const learns = (role: string) => role === "harvester" ? harvestersLearn : exploring;
+    const learns = (role: string) => GENERALIST ? exploring : role === "harvester" ? harvestersLearn : exploring;
 
     const actions = new Map<string, number>();
     for (const c of this.env.world.creeps) {
       // Builders are SCRIPTED (no table, no learning): fill -> build while a
       // site exists, trained-harvester behavior otherwise.
-      if (c.role === "builder") {
+      if (c.role === "builder" && !GENERALIST) {
         actions.set(c.id, scriptedBuilderAction(this.env, c, this.agent, this.buildersFilling));
         continue;
       }
@@ -500,7 +507,7 @@ export class TrainingRun {
       if (!opt) continue; // spawned this very tick; first decision next tick
       const r = rewards.get(c.id) ?? 0;
       opt.reward += opt.gammaPow * r;
-      opt.gammaPow *= this.agent.gamma;
+      opt.gammaPow *= agentFor(c.role).gamma;
       opt.ticks++;
       if (exploring) this.epReward += r;
 
@@ -732,8 +739,7 @@ export class TrainingRun {
     const score = this.greedyScore();
     const isBest = !this.best || score > this.best.score;
     if (isBest) {
-      this.best = { score, episode: this.episode - 1, tables: [this.agent, this.upgrader, this.builder, this.transporter]
-        .map(q => JSON.stringify(q.toJSON())) };
+      this.best = { score, episode: this.episode - 1, tables: this.allTables().map(q => JSON.stringify(q.toJSON())) };
     }
     // on disk at once (Dennis, 2026-12-07): a long run (25k-tick episodes, hours) can be deployed mid-way,
     // and a crash or Ctrl-C no longer loses the best tables
@@ -746,18 +752,20 @@ export class TrainingRun {
    *  of the best snapshot. */
   saveFinalPolicies(dir: string): void {
     fs.mkdirSync(dir, { recursive: true });
-    const names = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json"];
-    [this.agent, this.upgrader, this.builder, this.transporter]
-      .forEach((q, i) => fs.writeFileSync(path.join(dir, names[i]), JSON.stringify(q.toJSON())));
+    this.allTables().forEach((q, i) => fs.writeFileSync(path.join(dir, TABLE_FILES[i]), JSON.stringify(q.toJSON())));
+  }
+
+  /** The tables in TABLE_FILES order: the four roles, plus the generalist table in --generalist mode. */
+  allTables(): QLearner[] {
+    const t = [this.agent, this.upgrader, this.builder, this.transporter];
+    return GENERALIST ? [...t, this.general] : t;
   }
 
   /** Save the best tables seen (the current ones if none were tested): all four roles. */
   saveBestPolicies(dir: string): { episode: number | null; score: number | null } {
     fs.mkdirSync(dir, { recursive: true });
-    const names = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json"];
-    const tables = this.best?.tables ?? [this.agent, this.upgrader, this.builder, this.transporter]
-      .map(q => JSON.stringify(q.toJSON()));
-    names.forEach((n, i) => fs.writeFileSync(path.join(dir, n), tables[i]));
+    const tables = this.best?.tables ?? this.allTables().map(q => JSON.stringify(q.toJSON()));
+    tables.forEach((t, i) => fs.writeFileSync(path.join(dir, TABLE_FILES[i]), t));
     this.saveStrategy(dir);
     return { episode: this.best?.episode ?? null, score: this.best?.score ?? null };
   }
@@ -828,11 +836,11 @@ export class GreedyLap {
     }
     const acts = new Map<string, number>();
     for (const c of env.world.creeps) {
-      if (c.role === "builder") {
+      if (c.role === "builder" && !GENERALIST) {
         acts.set(c.id, scriptedBuilderAction(env, c, run.agent, this.filling));
         continue;
       }
-      const agent = c.role === "harvester" ? run.agent
+      const agent = GENERALIST ? run.general : c.role === "harvester" ? run.agent
         : c.role === "transporter" ? run.transporter : run.upgrader;
       acts.set(c.id, bestValid(agent, env.stateOf(c), c, vocabFor(c.role)));
     }

@@ -13,7 +13,8 @@ import {
   applyInvaderArgs, BUILD_PRIORITY, parseBuildPriority, setBuildPriority, setContainerDecay, setContainerPlacementMode, setContainerSpacing, setContainerTarget,
   setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots,
 } from "../sim/world.js";
-import { BUILDER_NUM_ACTIONS, NUM_ACTIONS, NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS } from "./env.js";
+import { BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, NUM_ACTIONS, NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS,
+         setGeneralist } from "./env.js";
 import { QLearner } from "./qlearn.js";
 import { planFromJSON, type DefensePlan } from "./defense.js";
 import type { Policies } from "./trainer.js";
@@ -28,6 +29,8 @@ export type RunArgs = { room: string; ticks: number; rest: string[] };
  *  --ticks takes "--ticks N" or "--ticks=N"; the room is the first *.json arg, else the newest rooms/*.live.json. */
 export function parseRunArgs(argv: string[]): RunArgs {
   let rest = applyInvaderArgs(argv);
+  // --generalist: one shared body-aware table for every creep (env.ts GENERALIST); an env var, so workers inherit it
+  if (rest.includes("--generalist")) { setGeneralist(true); rest = rest.filter(a => a !== "--generalist"); }
   if (rest.includes("--no-invaders")) { process.env.INVADERS = "0"; rest = rest.filter(a => a !== "--no-invaders"); }
   let ticks = DEFAULT_TICKS;
   const i = rest.findIndex(a => a === "--ticks" || a.startsWith("--ticks="));
@@ -81,11 +84,12 @@ export type Saved = {
   loaded: string[];                                  // what was found, for the log line
 };
 
-const TABLES: [keyof Policies, string, number][] = [
-  ["harvester", "harvester_q.json", NUM_ACTIONS],
-  ["upgrader", "upgrader_q.json", UPGRADER_NUM_ACTIONS],
-  ["builder", "builder_q.json", BUILDER_NUM_ACTIONS],
-  ["transporter", "transporter_q.json", TRANSPORTER_NUM_ACTIONS],
+const TABLES: [keyof Policies, string, number, number][] = [
+  ["harvester", "harvester_q.json", NUM_STATES, NUM_ACTIONS],
+  ["upgrader", "upgrader_q.json", NUM_STATES, UPGRADER_NUM_ACTIONS],
+  ["builder", "builder_q.json", NUM_STATES, BUILDER_NUM_ACTIONS],
+  ["transporter", "transporter_q.json", NUM_STATES, TRANSPORTER_NUM_ACTIONS],
+  ["general", "general_q.json", GENERAL_NUM_STATES, GENERAL_NUM_ACTIONS],
 ];
 
 /** Everything a run can start from in `dir` (policies/, policies/final/, a branch dir). Tables of a stale
@@ -94,10 +98,10 @@ export function loadSaved(dir: string, log = true): Saved {
   const out: Saved = { policies: {}, loaded: [] };
   const read = (f: string) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
   const has = (f: string) => fs.existsSync(path.join(dir, f));
-  for (const [key, file, actions] of TABLES) {
+  for (const [key, file, states, actions] of TABLES) {
     if (!has(file)) continue;
     const q = QLearner.fromJSON(read(file));
-    if (q.numStates !== NUM_STATES || q.numActions !== actions) {
+    if (q.numStates !== states || q.numActions !== actions) {
       if (log) console.log(`ignoring ${path.join(dir, file)}: stale table shape`);
       continue;
     }

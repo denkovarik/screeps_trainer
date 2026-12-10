@@ -28,7 +28,11 @@ const flag = (name: string, dflt: number) => {
   const i = args.indexOf(name);
   return i >= 0 ? Number(args[i + 1]) : dflt;
 };
-const TABLES = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json"];
+// --generalist (parseRunArgs above sets GENERALIST=1): the shared table too, and everything goes to
+// policies/generalist/ -- policies/ stays what the deployed per-role bot is generated from
+const GEN = process.env.GENERALIST === "1";
+const TABLES = ["harvester_q.json", "upgrader_q.json", "builder_q.json", "transporter_q.json", ...(GEN ? ["general_q.json"] : [])];
+const POL = GEN ? "policies/generalist" : "policies";
 
 if (args[0] === "--worker") await worker();
 else await coordinator();
@@ -46,7 +50,7 @@ async function worker(): Promise<void> {
   applySaved(run, saved);
   run.bestEvery = 0;                           // the coordinator runs the test lap
   run.epsilonDecay = Math.pow(Math.max(0.05, state.epsEnd) / Math.max(0.05, state.epsStart), 1 / Math.max(1, episodes));
-  for (const q of [run.agent, run.upgrader, run.builder, run.transporter]) q.alpha = state.alpha;
+  for (const q of [run.agent, run.upgrader, run.builder, run.transporter, run.general]) q.alpha = state.alpha;
   const pool = path.join(dir, "build_pool.json");
   if (fs.existsSync(pool)) run.buildOrder.pool = JSON.parse(fs.readFileSync(pool, "utf8"));
   const dpool = path.join(dir, "defense_pool.json");
@@ -79,19 +83,34 @@ async function coordinator(): Promise<void> {
   const root = path.resolve("runs/branches");
   fs.rmSync(root, { recursive: true, force: true });
   const dirs = Array.from({ length: N }, (_, i) => path.join(root, `b${i + 1}`));
-  const eps0 = cont ? 0.3 : 1.0;
+  // --eps0 X: the exploration the schedule starts from (default 0.3 with --continue, else 1.0). Trained tables
+  // lose their habits fast at 0.3 (2026-12-09: a 131k colony fell to 2k-90k in round 1), so continue gently.
+  const eps0 = args.includes("--eps0") ? flag("--eps0", 0.3) : cont ? 0.3 : 1.0;
   const schedule = (r: number) => Math.max(0.05, eps0 * Math.pow(0.05 / eps0, Math.min(1, r / Math.max(1, R * 0.66))));
   dirs.forEach((d, i) => {
     fs.mkdirSync(d, { recursive: true });
+    // --continue starts from POL; a first generalist run takes bodies, build order and defense plan from policies/
     if (cont) for (const t of [...TABLES, "bodies.json", "build_order.json", "defense.json"]) {
-      if (fs.existsSync(path.join("policies", t))) fs.copyFileSync(path.join("policies", t), path.join(d, t));
+      const src = [POL, "policies"].map(p => path.join(p, t)).find(f => fs.existsSync(f));
+      if (src) fs.copyFileSync(src, path.join(d, t));
     }
     fs.writeFileSync(path.join(d, "state.json"), JSON.stringify({
       alpha: +(0.1 + 0.2 * i / Math.max(1, N - 1)).toFixed(3), jitter: 0.7 + 0.6 * Math.random(), lineage: `b${i + 1}` }));
   });
   console.log(`branches: ${N} x ${R} rounds x ${E} episodes x ${T} ticks on ${room} (${describeInvaders()})` +
               `${cont ? " (from policies/)" : ""}\n`);
+  // --continue: the tables we start from set the bar. Without this, round 1's winner overwrote policies/ even
+  // when it was worse than what was there (2026-12-09: 90.9k replaced a 131k colony).
   let best = -Infinity;
+  if (cont && (!GEN || fs.existsSync(path.join(POL, "general_q.json")))) {
+    process.env.PLACE_READONLY = "1";
+    const { TrainingRun } = await import("./trainer.js");
+    const saved = loadSaved(path.resolve(POL), false);
+    const base: any = new TrainingRun(room, 1, T, saved.policies, 0, false, false);
+    applySaved(base, saved);
+    best = base.greedyScore(T);
+    console.log(`starting tables (${POL}/) score ${Math.round(best)} on a greedy lap -- only a better branch replaces them`);
+  }
   const t0 = Date.now();
   // PROGRESS BAR + ETA. Work = world ticks simulated. Per branch per round: E training episodes (the trainer's
   // curriculum ramps each one from min(10k, T) up by 100 ticks per episode, capped at T) + one greedy test lap of T.
@@ -152,9 +171,10 @@ async function coordinator(): Promise<void> {
     if (top.score > best) {
       best = top.score;
       for (const f of [...TABLES, "build_order.json", "defense.json", "bodies.json"]) {
-        if (fs.existsSync(path.join(top.d, f))) fs.copyFileSync(path.join(top.d, f), path.join("policies", f));
+        fs.mkdirSync(POL, { recursive: true });
+        if (fs.existsSync(path.join(top.d, f))) fs.copyFileSync(path.join(top.d, f), path.join(POL, f));
       }
-      note = `  << new best (${path.basename(top.d)}) saved to policies/`;
+      note = `  << new best (${path.basename(top.d)}) saved to ${POL}/`;
       const dj = path.join(top.d, "defense.json");
       if (fs.existsSync(dj)) note += `\n    defense: ${describePlan(planFromJSON(JSON.parse(fs.readFileSync(dj, "utf8")).plan))}`;
     }
@@ -179,8 +199,10 @@ async function coordinator(): Promise<void> {
   if (tty) process.stdout.write("\r\x1b[K");
   const last = dirs.map(d => ({ d, ...JSON.parse(fs.readFileSync(path.join(d, "result.json"), "utf8")) }))
                    .sort((a, b) => b.score - a.score)[0];
-  fs.mkdirSync("policies/final", { recursive: true });
-  for (const f of TABLES) fs.copyFileSync(path.join(last.d, f), path.join("policies/final", f));
-  console.log(`\ndone in ${((Date.now() - t0) / 60000).toFixed(1)} min: best ${Math.round(best)} is in policies/ (deploy with ` +
-              `python3 scripts/deploy_bot.py test); the strongest branch's latest tables are in policies/final/`);
+  fs.mkdirSync(`${POL}/final`, { recursive: true });
+  for (const f of TABLES) if (fs.existsSync(path.join(last.d, f))) fs.copyFileSync(path.join(last.d, f), path.join(`${POL}/final`, f));
+  console.log(`\ndone in ${((Date.now() - t0) / 60000).toFixed(1)} min: best ${Math.round(best)} is in ${POL}/` +
+              (GEN ? " (generalist: the bot can't run it yet -- view with src/server.ts --generalist --policy=" + POL + ")"
+                   : " (deploy with python3 scripts/deploy_bot.py test)") +
+              `; the strongest branch's latest tables are in ${POL}/final/`);
 }
