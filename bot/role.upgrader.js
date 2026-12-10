@@ -4,7 +4,7 @@
 var lib = require('lib');
 var Q = require('q.upgrader');
 
-var ACTIONS = ['refuel', 'upgrade'];
+var ACTIONS = ['refuel', 'upgrade', 'flee'];
 
 module.exports.run = function (creep) {
   lib.runWithPolicy(creep, Q, ACTIONS, lib.storedAvail);

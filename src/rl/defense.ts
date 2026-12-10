@@ -11,29 +11,36 @@
 export type DefensePlan = {
   builderRaise: number;    // builders raise ramparts/walls to this many hits (0 = builders leave them alone)
   builderFirst: boolean;   // true: before building sites; false: only when no site is open
-  towerRaise: number;      // the tower raises ramparts/walls to this many hits with spare energy (at least TOWER_MIN)
+  towerFloor: number;      // FAST phase: the tower raises ramparts/walls to this many hits with spare energy (>= TOWER_MIN)
+  towerSlowEvery: number;  // SLOW phase above the floor: one repair every N ticks, only while the spawn + extensions
+                           // are full and the tower is above its reserve -- a steady build-up toward full strength
 };
 
 // The choices per gene. Tower "no cap" (Infinity) is the old behavior: it levels every rampart/wall evenly.
 export const BUILDER_RAISE = [0, 3_000, 10_000, 30_000, 100_000];
 // The tower ALWAYS repairs defenses (Dennis, 2026-12-08: "make the tower always repair"): the learner picks how
 // high, never "not at all". A plan saved with less (an older 0 = "tower only shoots") loads as TOWER_MIN.
+// (Dennis, 2026-12-10: the old hard cap left every wall parked at 10k forever. Now the cap is only the end of the
+// FAST phase; above it the tower keeps building up SLOWLY from surplus energy, never stopping. The learner picks
+// the floor and the slow rate.)
 export const TOWER_MIN = 10_000;
-export const TOWER_RAISE = [TOWER_MIN, 50_000, 200_000, Infinity];
+export const TOWER_FLOOR = [TOWER_MIN, 30_000, 100_000, Infinity];
+export const TOWER_SLOW_EVERY = [1, 2, 5, 10, 20];
+export const DEFAULT_SLOW_EVERY = 5;
 
 // What every plan-less run used before 2026-12-08 (sim): builders never touch defenses, the tower levels them all.
-export const DEFAULT_PLAN: DefensePlan = { builderRaise: 0, builderFirst: false, towerRaise: Infinity };
+export const DEFAULT_PLAN: DefensePlan = { builderRaise: 0, builderFirst: false, towerFloor: Infinity, towerSlowEvery: 1 };
 
 export type PlanElite = { plan: DefensePlan; sum: number; n: number };
 const MAX_POOL = 12;
-const key = (p: DefensePlan) => `${p.builderRaise}|${p.builderFirst}|${p.towerRaise}`;
+const key = (p: DefensePlan) => `${p.builderRaise}|${p.builderFirst}|${p.towerFloor}|${p.towerSlowEvery}`;
 const pick = <T>(a: T[]) => a[Math.floor(Math.random() * a.length)];
 
 export function describePlan(p: DefensePlan): string {
   const b = p.builderRaise ? `builders raise to ${p.builderRaise / 1000}k ${p.builderFirst ? "BEFORE" : "after"} sites`
                            : "builders leave defenses";
-  const t = p.towerRaise === Infinity ? "tower levels all"
-                               : `tower raises to ${p.towerRaise / 1000}k`;
+  const t = p.towerFloor === Infinity ? "tower levels all at full speed"
+                               : `tower fast to ${p.towerFloor / 1000}k, then 1 repair/${p.towerSlowEvery} ticks`;
   return `${b}, ${t}`;
 }
 
@@ -90,12 +97,13 @@ export class DefenseEvolver {
 }
 
 function random(): DefensePlan {
-  return { builderRaise: pick(BUILDER_RAISE), builderFirst: Math.random() < 0.5, towerRaise: pick(TOWER_RAISE) };
+  return { builderRaise: pick(BUILDER_RAISE), builderFirst: Math.random() < 0.5, towerFloor: pick(TOWER_FLOOR),
+           towerSlowEvery: pick(TOWER_SLOW_EVERY) };
 }
 
 function mutate(p: DefensePlan): DefensePlan {
   const q = { ...p };
-  const g = Math.floor(Math.random() * 3);
+  const g = Math.floor(Math.random() * 4);
   const step = <T>(opts: T[], v: T) => {         // move one notch up or down (or anywhere, now and then)
     if (Math.random() < 0.2) return pick(opts);
     const i = opts.indexOf(v);
@@ -104,16 +112,21 @@ function mutate(p: DefensePlan): DefensePlan {
   };
   if (g === 0) q.builderRaise = step(BUILDER_RAISE, p.builderRaise);
   else if (g === 1) q.builderFirst = !p.builderFirst;
-  else q.towerRaise = step(TOWER_RAISE, p.towerRaise);
+  else if (g === 2) q.towerFloor = step(TOWER_FLOOR, p.towerFloor);
+  else q.towerSlowEvery = step(TOWER_SLOW_EVERY, p.towerSlowEvery);
   return q;
 }
 
-// Infinity is stored as null in JSON files (policies/defense.json, bot/defense.js).
-export function planToJSON(p: DefensePlan): { builderRaise: number; builderFirst: boolean; towerRaise: number | null } {
-  return { ...p, towerRaise: p.towerRaise === Infinity ? null : p.towerRaise };
+// Infinity is stored as null in JSON files (policies/defense.json, bot/defense.js). Plans saved before 2026-12-10
+// have towerRaise (a hard cap): it loads as the floor, with the default slow rate above it.
+export function planToJSON(p: DefensePlan): { builderRaise: number; builderFirst: boolean; towerFloor: number | null;
+                                              towerSlowEvery: number } {
+  return { ...p, towerFloor: p.towerFloor === Infinity ? null : p.towerFloor };
 }
 export function planFromJSON(j: any): DefensePlan {
+  const floor = j?.towerFloor !== undefined ? j.towerFloor : j?.towerRaise;
+  const every = Math.round(Number(j?.towerSlowEvery));
   return { builderRaise: Number(j?.builderRaise ?? 0), builderFirst: !!j?.builderFirst,
-           towerRaise: j?.towerRaise === null || j?.towerRaise === undefined ? Infinity
-                     : Math.max(TOWER_MIN, Number(j.towerRaise) || 0) };
+           towerFloor: floor === null || floor === undefined ? Infinity : Math.max(TOWER_MIN, Number(floor) || 0),
+           towerSlowEvery: every >= 1 ? every : DEFAULT_SLOW_EVERY };
 }

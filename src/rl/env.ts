@@ -9,10 +9,10 @@
 // Each creep sees its own state and earns its own reward; crowding around
 // sources is real (creeps exclude each other), so with enough creeps the
 // congestion training comes from the swarm itself.
-import { haulableEnergy, balanceError, BUILDER_ACTIONS, buffers, GENERAL_ACTIONS, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
+import { DANGER_RANGE, inDanger, haulableEnergy, balanceError, BUILDER_ACTIONS, buffers, GENERAL_ACTIONS, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
 import {
   BODY_MENU, CREEP_LIFESPAN, loadWorld, repairTargets, stepWorld, trySpawnCreep,
-  UPGRADE_RANGE, type World,
+  UPGRADE_RANGE, DEFENSE_TYPES, reserveFrac, type World,
 } from "../sim/world.js";
 import type { BodySpec, CreepIntent, CreepRole, SimCreep } from "../shared.js";
 
@@ -36,6 +36,41 @@ export const WEALTH_WEIGHTS: Record<string, number> = {
 export const CONSTRUCTION_WEIGHT = 0.9; // energy embodied in sites/structures
 export const CONTROLLER_WEIGHT = 0.9;   // energy converted to controller progress
 export const TICK_PENALTY = 0.01;
+
+// DEFENSE AS AN ASSET (Dennis, 2026-12-10). Wall/rampart hits used to be worth only their 1-energy build cost
+// spread over 300M hits -- effectively zero -- so every repair above the minimum scored as wasted energy and the
+// learner parked all defenses at 10k. Now hits are valued at the energy price of putting them there (a creep repairs
+// 100 hits per energy), as embodied construction, with diminishing returns: hit h is worth
+// DEFENSE_HIT_VALUE / (1 + h / DEFENSE_SATURATION). So a tower repair (800 hits / 10 energy up close) roughly breaks
+// even against energy held in a tower at low hits, and beats energy idling in storage until ~300k; past that, walls
+// only pay if raids actually hit them. It's a stock: decay and invader damage take it away automatically.
+export const DEFENSE_HIT_VALUE = CONSTRUCTION_WEIGHT / 100;
+export const DEFENSE_SATURATION = 300_000;
+// THE RESERVE (Dennis, 2026-12-10: "create some type of incentive to keep the containers full of energy ... after an
+// attack they need to repair a bunch of buildings ... or all the creeps die, they can spawn new creeps"). Every tick
+// the test laps pay RESERVE_BONUS x (reserve fill / RESERVE_TARGET), capped at 1: an insurance premium for holding
+// banked energy. It saturates at RESERVE_TARGET (60%) so source containers never fill up and waste mining.
+// Holding the target for a whole 15k-tick lap pays ~7.5k -- a few % of a lap's score: enough to beat spending that
+// energy on extra creeps, not enough to beat upgrading the surplus above the target.
+export const RESERVE_BONUS = 0.5;
+export const RESERVE_TARGET = 0.6;
+export function reserveBonus(world: World): number {
+  return RESERVE_BONUS * Math.min(1, reserveFrac(world) / RESERVE_TARGET);
+}
+// Spawning is charged in the test laps at the average spawn/extension price: the haulers were paid for filling the
+// spawn and extensions, so an unpriced spawn made every extra creep count as profit ("spawn everything it can").
+export const SPAWN_CHARGE = (WEALTH_WEIGHTS.spawn + WEALTH_WEIGHTS.extension) / 2;
+
+export function defenseValue(world: World): number {
+  let v = 0;
+  for (const st of world.room.structures) {
+    if (!DEFENSE_TYPES.has(st.type)) continue;
+    const hp = world.structureHits.get(st.id);
+    if (!hp || hp.hits <= 0) continue;
+    v += DEFENSE_HIT_VALUE * DEFENSE_SATURATION * Math.log1p(hp.hits / DEFENSE_SATURATION);
+  }
+  return v;
+}
 
 // Loitering: a creep that neither moves nor works for more than IDLE_GRACE
 // consecutive ticks bleeds extra reward — parked creeps clog paths.
@@ -98,7 +133,11 @@ export const creepValue = (c: SimCreep) => c.bodyCost * (c.ttl / CREEP_LIFESPAN)
 // controller — without the bit, that aliases with "partial after one harvest
 // tick at the source" and the two situations poison each other's Q-value.
 // Deliberately still tiny; the macro layer owns all other spatial reasoning.
-export const NUM_STATES = 12;
+// DANGER (2026-12-10, learned fleeing): the top bit -- an invader within DANGER_RANGE. States 0..11 are the
+// old safe layout unchanged, 12..23 the same situations under threat, where "flee" becomes choosable.
+export const SAFE_STATES = 12;
+export const NUM_STATES = SAFE_STATES * 2;
+export { DANGER_RANGE };
 export const NUM_ACTIONS = HARVESTER_ACTIONS.length;       // 3
 export const UPGRADER_NUM_ACTIONS = UPGRADER_ACTIONS.length; // 2 (refuel/upgrade)
 export const BUILDER_NUM_ACTIONS = BUILDER_ACTIONS.length;   // 4
@@ -147,7 +186,9 @@ const GAIN_ACTIONS = new Set(["harvest", "withdraw", "refuel", "loadup"]);
 // (a WORK-less creep gathers with loadup). Every creep the sim spawns has CARRY, so nothing masks on that.
 const WORK_ACTIONS = new Set(["harvest", "build", "upgrade", "refuel"]);
 
-export function isValidAction(creep: SimCreep, action: string): boolean {
+/** state: the creep's current state index, when known -- "flee" is valid only in a danger state. */
+export function isValidAction(creep: SimCreep, action: string, state?: number): boolean {
+  if (action === "flee") return state !== undefined && !GENERALIST && state >= SAFE_STATES;
   if (WORK_ACTIONS.has(action) && creep.body && creep.body.work <= 0) return false;
   if (SPEND_ACTIONS.has(action)) return creep.store > 0;
   if (GAIN_ACTIONS.has(action)) return creep.store < creep.storeCapacity;
@@ -159,7 +200,7 @@ export function bestValid(agent: { q: Float64Array; numActions: number },
                           state: number, creep: SimCreep, vocab: readonly string[]): number {
   let b = -1;
   for (let a = 0; a < vocab.length; a++) {
-    if (!isValidAction(creep, vocab[a])) continue;
+    if (!isValidAction(creep, vocab[a], state)) continue;
     if (b === -1 || agent.q[state * agent.numActions + a] > agent.q[state * agent.numActions + b]) b = a;
   }
   return b === -1 ? 0 : b;
@@ -170,7 +211,7 @@ export function stateNames(): string[] {
   const sink = ["sinks-full", "sink-free"];
   const at = ["afield", "at-ctrl"];
   const names: string[] = [];
-  for (const c of carry) for (const s of sink) for (const a of at) names.push(`${c}/${s}/${a}`);
+  for (const d of ["", "/DANGER"]) for (const c of carry) for (const s of sink) for (const a of at) names.push(`${c}/${s}/${a}${d}`);
   return names;
 }
 
@@ -381,7 +422,8 @@ export class HarvesterEnv {
     const bit3 = role === "transporter"
       ? (haulableEnergy(this.world) ? 1 : 0)
       : (Math.max(Math.abs(creep.x - ctrl.x), Math.abs(creep.y - ctrl.y)) <= UPGRADE_RANGE ? 1 : 0);
-    return (carry * 2 + context) * 2 + bit3;
+    const danger = inDanger(this.world, creep) ? 1 : 0;
+    return danger * SAFE_STATES + (carry * 2 + context) * 2 + bit3;
   }
 
   spawnerState(): number {
@@ -614,6 +656,7 @@ export class HarvesterEnv {
     // Energy embodied in the base itself (built structures + all sites'
     // funded progress) and in controller progress.
     w += CONSTRUCTION_WEIGHT * this.world.builtValue;
+    w += defenseValue(this.world);           // wall/rampart strength (valued above)
     for (const site of this.world.constructionSites) {
       w += CONSTRUCTION_WEIGHT * site.progress;
     }

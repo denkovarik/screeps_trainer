@@ -6,10 +6,13 @@
 //   3. REPAIR, the same tiers as the trainer (src/sim/world.ts, tower):
 //      a. a rampart about to decay away (<= 300 hits) — even below the reserve
 //      b. a decaying structure (road, container, ...) under 50% of its hits
-//      c. the rampart/wall with the LOWEST hits, but only below the learned
-//         defense plan's towerRaise (defense.js; at least 10k, null = no cap)
-//      d. otherwise the most-worn other structure
-//      b-d only with energy above the DEFENSE_RESERVE, so a repair spree never
+//      c. FAST phase: the rampart/wall with the LOWEST hits below the learned plan's towerFloor
+//         (defense.js; at least 10k, null = always full speed)
+//      d. SLOW phase (Dennis, 2026-12-10: never park the walls at a cap): every towerSlowEvery ticks, while the
+//         spawn + extensions are full, the weakest rampart/wall ABOVE the floor — a steady build-up toward full.
+//         The rate scales with the containers/storage reserve: full = the plan's rate, half = half, <10% = off
+//      e. otherwise the most-worn other structure
+//      b-e only with energy above the DEFENSE_RESERVE, so a repair spree never
 //      leaves the tower unable to shoot when a raid arrives. The transporters
 //      keep the tower fed (third rung of the fill ladder).
 // STATIC module.
@@ -37,15 +40,19 @@ module.exports.run = function (tower) {
     return;
   }
 
-  var cap = lib.defenseCap(lib.DEFENSE.towerRaise);
-  var dying = null, lowestDefense = null, worst = null, worstFrac = 1;
+  var plan = lib.DEFENSE;
+  var cap = lib.defenseCap(plan.towerFloor);
+  var dying = null, lowestDefense = null, lowestAbove = null, worst = null, worstFrac = 1;
   var all = tower.room.find(FIND_STRUCTURES, { filter: function (s) { return s.hits && s.hits < s.hitsMax; } });
   for (var j = 0; j < all.length; j++) {
     var s = all[j];
     if (lib.isDefense(s)) {
       if (s.structureType === STRUCTURE_RAMPART && !s.my) continue;
       if (s.structureType === STRUCTURE_RAMPART && s.hits <= RAMPART_DECAY && (!dying || s.hits < dying.hits)) dying = s;
-      if (s.hits >= cap) continue;
+      if (s.hits >= cap) {
+        if (!lowestAbove || s.hits < lowestAbove.hits) lowestAbove = s;
+        continue;
+      }
       if (!lowestDefense || s.hits < lowestDefense.hits) lowestDefense = s;
       continue;
     }
@@ -54,5 +61,9 @@ module.exports.run = function (tower) {
   }
   var target = dying;
   if (!target) target = (!worst || (worstFrac >= REPAIR_URGENT && lowestDefense)) ? (lowestDefense || worst) : worst;
+  // slow phase: nothing urgent and nothing under the floor
+  if (!dying && lowestAbove && (!target || (target !== lowestDefense && worstFrac >= REPAIR_URGENT)) &&
+      tower.room.energyAvailable >= tower.room.energyCapacityAvailable &&
+      Game.time % lib.slowInterval(plan.towerSlowEvery || 5, lib.reserveFrac(tower.room)) === 0) target = lowestAbove;
   if (target && (dying || tower.store.getUsedCapacity(RESOURCE_ENERGY) > DEFENSE_RESERVE)) tower.repair(target);
 };

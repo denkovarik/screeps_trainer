@@ -16,11 +16,27 @@
 // Replacement is automatic: TTL deaths drop the counts, the quotas refill.
 import { defenseTargets, planOf, repairTargets } from "../sim/world.js";
 import type { BodySpec, CreepRole, SimCreep } from "../shared.js";
-import { balanceError, buffers, primarySinkFree } from "../sim/macros.js";
+import { balanceError, buffers, HARVESTER_ACTIONS, primarySinkFree } from "../sim/macros.js";
+import { bestValid } from "./env.js";
 import { BODY_MENU, bodyCostOf, type World } from "../sim/world.js";
 import type { HarvesterEnv } from "./env.js";
 import type { BodyEvolver } from "./evolve.js";
 import type { QLearner } from "./qlearn.js";
+import { DEFAULT_WORKFORCE, type WorkforcePlan } from "./workforce.js";
+import { reserveFrac, SOURCE_REGEN_TICKS } from "../sim/world.js";
+
+// The learned WORKFORCE PLAN (rl/workforce.ts; policies/workforce.json -> bot/workforce.js): caps on top of the
+// adaptive quotas. One process-wide plan, like BUILD_PRIORITY: session.ts loads the saved one, the plan search
+// (eval_workforce.ts) swaps candidates in per lap.
+export let WORKFORCE: WorkforcePlan = { ...DEFAULT_WORKFORCE };
+export function setWorkforcePlan(p: WorkforcePlan): void { WORKFORCE = { ...p }; }
+export const HARVEST_POWER = 2;
+/** WORK parts that drain every source exactly: capacity per regen / 2 per WORK (5 for a 3000 source). */
+export function harvestWorkNeed(w: World): number {
+  let need = 0;
+  for (const src of w.room.sources) need += src.energyCapacity / SOURCE_REGEN_TICKS / HARVEST_POWER;
+  return need;
+}
 
 // Adaptive workforce (Dennis, 2026-07-12) — mirror of the bot governor's:
 // every role's headcount ramps up and down with measured NEED, inside
@@ -217,11 +233,19 @@ export function scriptedGovernor(
       ? { role, body: evolver.proposeBody(role, budget, greedyBodies) }
       : { role, buildIdx };
 
+  // the workforce plan's caps (Dennis 2026-12-10: do more with less; bot/governor.js mirrors)
+  const plan = WORKFORCE;
+  const harvWork = w.creeps.reduce((n, c) => n + (c.role === "harvester" ? c.body.work : 0), 0);
+  const harvCapped = harvWork >= harvestWorkNeed(w) * (1 + plan.harvestWorkSlack);
+  const tQuota = Math.min(quota.transporter, plan.transporterMax);
+  const uQuota = Math.min(quota.upgrader, plan.upgraderMax);
+  const uGate = u === 0 || reserveFrac(w) >= plan.upgradeReserveGate;
+
   if (h < 2) return order("harvester", WCM);
   if (b < builderTarget) return order("builder", WCM);
-  if (buffersBuilt && t < quota.transporter) return order("transporter", CCMM);
-  if (h < quota.harvester) return order("harvester", WCM);
-  if (u < quota.upgrader) return order("upgrader", WCM);
+  if (buffersBuilt && t < tQuota) return order("transporter", CCMM);
+  if (h < quota.harvester && !harvCapped) return order("harvester", WCM);
+  if (u < uQuota && uGate) return order("upgrader", WCM);
   return null;
 }
 
@@ -247,7 +271,7 @@ export function scriptedBuilderAction(
     return filling.get(creep.id) ? 0 : 1; // refuel : build
   }
   // No site: the harvester policy decides (its actions map onto builder
-  // action indices: harvest->0, deliver->2, upgrade->3).
-  const a = harvester.best(env.stateOf(creep, "harvester"));
-  return [0, 2, 3][a];
+  // action indices: harvest->0, deliver->2, upgrade->3, flee->4), masked like every policy choice.
+  const a = bestValid(harvester, env.stateOf(creep, "harvester"), creep, HARVESTER_ACTIONS);
+  return [0, 2, 3, 4][a];
 }

@@ -6,7 +6,7 @@
 var lib = require('lib');
 var Q = require('q.transporter');
 
-var ACTIONS = ['loadup', 'fill', 'balance'];
+var ACTIONS = ['loadup', 'fill', 'balance', 'flee'];
 
 module.exports.run = function (creep) {
   lib.runWithPolicy(creep, Q, ACTIONS, lib.primarySinkFree, lib.haulableEnergy);

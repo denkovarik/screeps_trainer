@@ -144,6 +144,37 @@ export function defenseTargets(world: World, cap: number): { id: string; x: numb
   return out.sort((a, b) => a.hits - b.hits);
 }
 export const planOf = (world: World): DefensePlan => world.defensePlan ?? DEFAULT_PLAN;
+/** How full the room's RESERVE is, 0..1: energy in containers + storage over their capacity (storage counts up to
+ *  RESERVE_STORAGE_CAP, so a 1M storage doesn't make every reserve look empty). bot/lib.js reserveFrac mirrors. */
+export const RESERVE_STORAGE_CAP = 50_000;
+export function reserveFrac(world: World): number {
+  let have = 0, cap = 0;
+  for (const s of world.room.structures) {
+    if (s.type !== "container" && s.type !== "storage") continue;
+    const st = world.structureEnergy.get(s.id);
+    if (!st) continue;
+    const c = s.type === "storage" ? Math.min(st.capacity, RESERVE_STORAGE_CAP) : st.capacity;
+    have += Math.min(st.energy, c);
+    cap += c;
+  }
+  return cap > 0 ? have / cap : 0;
+}
+/** The slow phase's interval at this reserve level (Dennis, 2026-12-10: "the more energy stored in containers, the
+ *  more they can spend"): the plan's rate at a full reserve, proportionally slower as it drains, off below 10%. */
+export const RESERVE_MIN = 0.1;
+export function slowInterval(every: number, reserve: number): number {
+  return reserve < RESERVE_MIN ? Infinity : Math.max(1, Math.round(every / Math.min(1, reserve)));
+}
+
+/** Spawn + extensions all full (the bot's room.energyAvailable === room.energyCapacityAvailable). */
+export function spawnEnergyFull(world: World): boolean {
+  for (const s of world.room.structures) {
+    if (s.type !== "spawn" && s.type !== "extension") continue;
+    const st = world.structureEnergy.get(s.id);
+    if (st && st.energy < st.capacity) return false;
+  }
+  return true;
+}
 
 export function repairTargets(world: World, urgent: boolean): { id: string; x: number; y: number; frac: number }[] {
   const out: { id: string; x: number; y: number; frac: number }[] = [];
@@ -270,6 +301,12 @@ export type World = {
   // an invader steps in (the edge itself is wall in the sim). A raid comes through ONE door.
   exits: { side: ExitSide; tiles: { x: number; y: number }[] }[];
   hostileDamage: number;   // wealth destroyed by invaders (creeps, spawn drain)
+  // Creeps killed by invaders (2026-12-10, learned fleeing): id -> the creep's remaining value at death
+  // (bodyCost x ttl / lifespan), read and cleared by the trainer, which charges it to the creep's last option;
+  // killedValue sums every kill for scorers (GreedyLap). Old-age deaths are not in here.
+  killedNow: Map<string, number>;
+  killedValue: number;
+  towerEnergySpent: number; // energy towers burned (attacks + repairs): charged in the test laps' score
   invadersKilled: number;
   nextInvaderAt: number | null;
   // "harvest" invader mode (the real game's rule): a raid lands once the
@@ -581,6 +618,9 @@ export function loadWorld(roomExportPath: string, opts: LoadOptions = {}): World
     hostiles: [],
     exits,
     hostileDamage: 0,
+    killedNow: new Map(),
+    killedValue: 0,
+    towerEnergySpent: 0,
     invadersKilled: 0,
     nextInvaderAt: null,
     invaderMinedAt: 0,
@@ -1513,6 +1553,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       }
       const dmg = bd <= 5 ? 600 : bd >= 20 ? 150 : 600 - (bd - 5) * 30;
       se.energy -= 10;
+      world.towerEnergySpent += 10;
       target.hits -= dmg;
       world.towerEvents.push({ id: st.id, x: st.x, y: st.y,
                                tx: target.x, ty: target.y, kind: "attack" });
@@ -1533,6 +1574,7 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       let worst: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
       let dying: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
       let lowestDefense: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
+      let lowestAbove: { id: string; hp: { hits: number; hitsMax: number }; frac: number } | null = null;
       for (const [hid, hp] of world.structureHits) {
         if (hp.hits >= hp.hitsMax) continue;
         const frac = hp.hits / hp.hitsMax;
@@ -1541,7 +1583,11 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         if (DEFENSE_TYPES.has(s2.type)) {
           // a rampart about to decay away is always saved; the learned plan only caps the raising
           if (s2.type === "rampart" && hp.hits <= RAMPART_DECAY && (!dying || hp.hits < dying.hp.hits)) dying = { id: hid, hp, frac };
-          if (hp.hits >= planOf(world).towerRaise) continue;    // the learned plan: the tower raises up to this
+          // the learned plan: FAST up to the floor; above it the SLOW phase (lowestAbove) picks it up
+          if (hp.hits >= planOf(world).towerFloor) {
+            if (!lowestAbove || hp.hits < lowestAbove.hp.hits) lowestAbove = { id: hid, hp, frac };
+            continue;
+          }
           if (!lowestDefense || hp.hits < lowestDefense.hp.hits) lowestDefense = { id: hid, hp, frac };
           continue;
         }
@@ -1553,11 +1599,19 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       // (main.js defend mirrors)
       if (dying) worst = dying;
       else if (!worst || (worst.frac >= REPAIR_URGENT && lowestDefense)) worst = lowestDefense ?? worst;
+      // SLOW phase (Dennis, 2026-12-10: "it should be constantly repairing ... till they're at full strength"):
+      // nothing urgent and nothing under the floor -> every towerSlowEvery ticks (slower as the containers/storage
+      // reserve drains, off below 10%), while the spawn + extensions are full (spawning comes first), raise the
+      // weakest wall/rampart above the floor. Never stops for good, just slows.
+      if (!dying && lowestAbove && (!worst || (worst !== lowestDefense && worst.frac >= REPAIR_URGENT)) &&
+          spawnEnergyFull(world) &&
+          world.tick % slowInterval(planOf(world).towerSlowEvery, reserveFrac(world)) === 0) worst = lowestAbove;
       if (worst) {
         const ws = world.room.structures.find(s2 => s2.id === worst!.id);
         if (ws && (se.energy > TOWER_RESERVE || dying)) {
           const range = Math.max(Math.abs(ws.x - st.x), Math.abs(ws.y - st.y));
           se.energy -= 10;
+          world.towerEnergySpent += 10;
           worst.hp.hits = Math.min(worst.hp.hitsMax, worst.hp.hits + towerFalloff(TOWER_REPAIR_POWER, range));
           world.towerEvents.push({ id: st.id, x: st.x, y: st.y, tx: ws.x, ty: ws.y, kind: "repair" });
         }
@@ -1694,6 +1748,9 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
         world.creeps = world.creeps.filter(c => c !== victim);
         leaveTombstone(world, victim);
         world.hostileDamage += 200;      // a worker creep's rough value
+        const lost = victim.bodyCost * Math.max(0, victim.ttl) / CREEP_LIFESPAN;
+        world.killedNow.set(victim.id, lost);
+        world.killedValue += lost;
         continue;
       }
       const sp = world.room.structures.find(s => s.type === "spawn");

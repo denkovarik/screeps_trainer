@@ -9,7 +9,7 @@
 //         drawn at the screen's full pixel density (sharp on high-DPI screens)
 // Pick with ?quality=low|high in the URL or the Q key (remembered per browser); default high.
 import { CONTROLLER_NEXT, normalizeFrame, type ActionKind, type RoomFrame } from "./frame.js";
-import { drawCreepHigh, drawRampartOverlay, drawRoadNetwork, drawSourceHigh, drawWallHigh, paintTerrainHigh } from "./look.js";
+import { drawCreepHigh, drawRampartsHigh, drawRoadNetwork, drawSourceHigh, drawWallsHigh, paintTerrainHigh } from "./look.js";
 
 export const ROOM_W = 50;
 export const ROOM_H = 50;
@@ -645,6 +645,46 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
     ctx.restore();
   }
 
+  // MINING (Dennis, 2026-12-10: "a harvesting animation, or at least face the source"): a strike flash on the
+  // source's face toward the miner, pulsing like a pick swing, and energy sparks arcing back to the creep.
+  // Each creep has its own phase so a crew doesn't swing in unison.
+  function drawMining(cx: number, cy: number, sx: number, sy: number, id: string, now: number) {
+    const ax = cx * tile + tile / 2, ay = cy * tile + tile / 2;
+    const bx = sx * tile + tile / 2, by = sy * tile + tile / 2;
+    const dx = ax - bx, dy = ay - by, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
+    let seed = 0; for (let i = 0; i < id.length; i++) seed = (seed * 31 + id.charCodeAt(i)) | 0;
+    const phase = ((seed >>> 0) % 1000) / 1000;
+    const period = 520;
+    const t = ((now / period) + phase) % 1;                // 0 = the strike
+    const hx = bx + ux * tile * 0.38, hy = by + uy * tile * 0.38;   // the struck face of the source
+    ctx.save();
+    // strike flash: bright right after the hit, fading over the swing
+    const flash = Math.max(0, 1 - t * 3.2);
+    if (flash > 0) {
+      const g = ctx.createRadialGradient(hx, hy, 0, hx, hy, tile * 0.32);
+      g.addColorStop(0, `rgba(255, 244, 190, ${0.85 * flash})`); g.addColorStop(1, "rgba(255, 220, 90, 0)");
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(hx, hy, tile * 0.32, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = `rgba(255, 250, 220, ${flash})`; ctx.lineWidth = Math.max(1, tile * 0.04); ctx.lineCap = "round";
+      ctx.beginPath();
+      for (let k = 0; k < 4; k++) {
+        const a = Math.atan2(uy, ux) + (k - 1.5) * 0.55, r0 = tile * 0.06, r1 = tile * (0.16 + 0.1 * flash);
+        ctx.moveTo(hx + Math.cos(a) * r0, hy + Math.sin(a) * r0); ctx.lineTo(hx + Math.cos(a) * r1, hy + Math.sin(a) * r1);
+      }
+      ctx.stroke();
+    }
+    // sparks: three bits of energy per swing, arcing from the struck face into the creep
+    for (let k = 0; k < 3; k++) {
+      const s = (t + k * 0.22) % 1;
+      if (s > 0.8) continue;
+      const f = s / 0.8, side = (k - 1) * tile * 0.22;
+      const px = hx + (ax - hx) * f - uy * side * Math.sin(Math.PI * f);
+      const py = hy + (ay - hy) * f + ux * side * Math.sin(Math.PI * f) - tile * 0.18 * Math.sin(Math.PI * f);
+      ctx.fillStyle = `rgba(255, 214, 60, ${0.9 * (1 - f * 0.6)})`;
+      ctx.beginPath(); ctx.arc(px, py, tile * (0.07 - 0.03 * f), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
   function drawUpgradeBeam(cx: number, cy: number, tx: number, ty: number,
                            rgb = "241, 196, 15") {
     const x1 = cx * tile + tile / 2;
@@ -760,6 +800,9 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
       if (p && (p.x !== c.x || p.y !== c.y) && Math.max(Math.abs(p.x - c.x), Math.abs(p.y - c.y)) <= 4) {
         const want = Math.atan2(c.y - p.y, c.x - p.x);
         if (Math.abs(c.x - p.x) + Math.abs(c.y - p.y) > 0.3) facing.set(c.id, want);
+      } else if (c.action && (c.action.x !== c.x || c.action.y !== c.y)) {
+        // standing and working (mining, upgrading, building, repairing): face the work
+        facing.set(c.id, Math.atan2(c.action.y - c.y, c.action.x - c.x));
       }
     }
     const pos = (c: { id: string; x: number; y: number }) => shown.get(c.id) ?? c;
@@ -896,9 +939,13 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
       if (st.hits !== undefined && st.hits > defenseMax) defenseMax = st.hits;
     }
 
-    // built walls by tile, so high-quality masonry joins its neighbors
-    const wallAt = new Set<string>();
-    for (const st of f.structures) if (st.type === "constructedWall" && st.hits !== undefined) wallAt.add(`${st.x},${st.y}`);
+    // high quality: every built wall in one pass, each connected run as one continuous block
+    if (high) drawWallsHigh(ctx, tile, f.structures
+      .filter(st => st.type === "constructedWall" && st.hits !== undefined)
+      .map(st => ({ x: st.x, y: st.y, hits: st.hits! })),
+      // natural rock, plus the novice-zone walls (no hits, not ours): a wall built against either runs into it
+      (x, y) => (terrainAt(f.terrain, x, y) & 1) === 1 ||
+        f.structures.some(st => st.type === "constructedWall" && st.hits === undefined && st.x === x && st.y === y));
 
     // structures (energy/hits from the frame)
     for (const st of f.structures) {
@@ -980,9 +1027,7 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
           // the game's novice-zone walls export without hits -- not the
           // player's; they read as terrain with a faint hatch
           if (st.hits === undefined) drawNoviceWall(px, py);
-          else if (high) drawWallHigh(ctx, tile, st.x, st.y, Math.sqrt(st.hits / defenseMax), {
-            n: wallAt.has(`${st.x},${st.y - 1}`), e: wallAt.has(`${st.x + 1},${st.y}`),
-            s: wallAt.has(`${st.x},${st.y + 1}`), w: wallAt.has(`${st.x - 1},${st.y}`) });
+          else if (high) { /* drawn above, as continuous blocks */ }
           else drawBuiltWall(px, py, st.hits, defenseMax);
           break;
 
@@ -1007,7 +1052,8 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
     for (const c of f.creeps) {
       if (c.hostile && !high) continue;
       const p = pos(c);
-      if (c.action) drawUpgradeBeam(p.x, p.y, c.action.x, c.action.y, ACTION_RGB[c.action.kind] ?? "220, 220, 220");
+      if (c.action && high && c.action.kind === "harvest") drawMining(p.x, p.y, c.action.x, c.action.y, c.id, now);
+      else if (c.action) drawUpgradeBeam(p.x, p.y, c.action.x, c.action.y, ACTION_RGB[c.action.kind] ?? "220, 220, 220");
       if (showRoutes && c.route) drawHaulLine(p.x, p.y, c.route.x, c.route.y);
       if (high) { drawCreepHigh(ctx, tile, p.x * tile + tile / 2, p.y * tile + tile / 2, c, facing.get(c.id) ?? (c.hostile ? -Math.PI / 2 : Math.PI / 2)); continue; }
       const b = c.body;
@@ -1018,10 +1064,8 @@ export function createRenderer(canvas: HTMLCanvasElement, opts: RenderOptions = 
 
     // ramparts over whatever stands on them (high)
     if (high) {
-      for (const st of f.structures) {
-        if (st.type !== "rampart") continue;
-        drawRampartOverlay(ctx, tile, st.x, st.y, st.hits !== undefined ? Math.sqrt(st.hits / defenseMax) : 1);
-      }
+      drawRampartsHigh(ctx, tile, f.structures.filter(st => st.type === "rampart")
+        .map(st => ({ x: st.x, y: st.y, strength: st.hits !== undefined ? Math.sqrt(st.hits / defenseMax) : 1 })));
     }
 
     // hostiles: invaders render red with a health bar (tower training rounds); high draws them with the creeps

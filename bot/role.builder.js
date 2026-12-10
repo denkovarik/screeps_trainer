@@ -6,7 +6,7 @@
 var lib = require('lib');
 var Qh = require('q.harvester');
 
-var HARVESTER_ACTIONS = ['harvest', 'deliver', 'upgrade'];
+var HARVESTER_ACTIONS = ['harvest', 'deliver', 'upgrade', 'flee'];
 
 module.exports.run = function (creep) {
   if (creep.spawning) return;

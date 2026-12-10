@@ -9,22 +9,22 @@ import { idx, stepToward, weightedField } from "./path.js";
 import { BUILD_PRIORITY, BUILD_RANGE, UPGRADE_RANGE, defenseTargets, moveCostGrid, planOf, repairTargets, type World } from "./world.js";
 import { orderedSite } from "../rl/buildorder.js";
 
-export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance";
+export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance" | "flee";
 
 // Per-role action vocabularies: harvesters bring energy in, upgraders REFUEL
 // (nearest of: usable source, or container/storage with energy — so a
 // blocked/far source loses to a close buffer) and pump the controller,
 // builders turn carried energy into structures (scripted; vocabulary used
 // for intent dispatch).
-export const HARVESTER_ACTIONS: MacroAction[] = ["harvest", "deliver", "upgrade"];
-export const UPGRADER_ACTIONS: MacroAction[] = ["refuel", "upgrade"];
+export const HARVESTER_ACTIONS: MacroAction[] = ["harvest", "deliver", "upgrade", "flee"];
+export const UPGRADER_ACTIONS: MacroAction[] = ["refuel", "upgrade", "flee"];
 // Builders REFUEL like upgraders (closest of container/storage/source) when
 // stocking up for a build.
-export const BUILDER_ACTIONS: MacroAction[] = ["refuel", "build", "deliver", "upgrade"];
+export const BUILDER_ACTIONS: MacroAction[] = ["refuel", "build", "deliver", "upgrade", "flee"];
 // Transporters are the colony's circulation: LOADUP from the fullest buffer,
 // FILL the spawn -> extension -> tower ladder, BALANCE into the emptiest
 // buffer. WHEN to do which is learned (q.transporter).
-export const TRANSPORTER_ACTIONS: MacroAction[] = ["loadup", "fill", "balance"];
+export const TRANSPORTER_ACTIONS: MacroAction[] = ["loadup", "fill", "balance", "flee"];
 // THE GENERALIST VOCABULARY (Dennis, 2026-12-09: "allowed to specialize ... while general enough to pick up other
 // work when needed"): with --generalist every creep chooses from ALL the colony's macros through ONE shared,
 // body-aware table; its body decides which are physically possible (rl/env.ts isValidAction), its state
@@ -203,7 +203,32 @@ export function pickSource(world: World, creep: SimCreep): Target | null {
 // back-and-forth Dennis has watched real bots do. If EVERY source is
 // unusable, queue at the committed one (if it still has energy) rather
 // than idling in the middle of the room.
+// Home source for harvesters (2026-12-10): the even split above counts only
+// creeps CURRENTLY harvesting, so a harvester away delivering frees its slot
+// and three could pile onto one source while the other ran with one and
+// regenerated energy unmined. A harvester instead keeps a permanent home: the
+// source with the fewest harvester WORK parts homed on it (spots permitting).
+export function homeSource(world: World, creep: SimCreep): Target | null {
+  const srcs = world.room.sources;
+  const cur = srcs.find(s => s.id === creep.homeId);
+  if (cur) return cur;
+  let best: Target | null = null, bestWork = Infinity, bestDist = Infinity;
+  for (const s of srcs) {
+    const homed = world.creeps.filter(c => c !== creep && c.role === "harvester" && c.homeId === s.id);
+    if (homed.length >= harvestSpots(world, s.x, s.y)) continue;
+    const work = homed.reduce((n, c) => n + c.body.work, 0);
+    const dist = chebyshev(creep.x, creep.y, s.x, s.y);
+    if (work < bestWork || (work === bestWork && dist < bestDist)) { best = s; bestWork = work; bestDist = dist; }
+  }
+  if (best) creep.homeId = best.id;
+  return best;
+}
+
 function committedSource(world: World, creep: SimCreep): Target | null {
+  if (creep.role === "harvester") {
+    const home = homeSource(world, creep);
+    if (home && (world.sourceEnergy.get(home.id)?.energy ?? 0) > 0 && !world.sourceEnergy.get(home.id)?.blocked) return home;
+  }
   const current = world.room.sources.find(s => s.id === creep.targetId);
   if (current && sourceUsable(world, current.id, creep)) return current;
   const fresh = pickSource(world, creep);
@@ -421,7 +446,83 @@ function parkIntent(world: World, creep: SimCreep): CreepIntent {
   return fallback ? { type: "move", ...fallback } : { type: "idle" };
 }
 
+// LEARNED FLEEING (Dennis, 2026-12-10: "make fleeing learned"). Every role's vocabulary ends in "flee",
+// which is only choosable while an invader is within DANGER_RANGE (the danger bit of the state, rl/env.ts).
+// The policy learns WHEN running beats finishing the job; this macro is only HOW: step to the neighbor tile
+// farthest (by walking distance) from every invader, treating a rampart as safe ground (invaders can't hit a
+// creep on one), ties broken toward the tower, else the spawn -- where the tower can cover it.
+export const DANGER_RANGE = 5;
+export function inDanger(world: World, creep: SimCreep): boolean {
+  for (const h of world.hostiles) if (chebyshev(creep.x, creep.y, h.x, h.y) <= DANGER_RANGE) return true;
+  return false;
+}
+const FLEE_SAFE = 8; // walking distance past which a tile counts as fully safe
+let threatCache: { world: World; tick: number; field: Int32Array } | null = null;
+function threatField(world: World): Int32Array {
+  if (threatCache && threatCache.world === world && threatCache.tick === world.tick) return threatCache.field;
+  const field = new Int32Array(2500).fill(FLEE_SAFE);
+  const queue: number[] = [];
+  for (const h of world.hostiles) { const i = idx(h.x, h.y); if (field[i] !== 0) { field[i] = 0; queue.push(i); } }
+  for (let qi = 0; qi < queue.length; qi++) {
+    const i = queue[qi], x = i % 50, y = (i - x) / 50, d = field[i] + 1;
+    if (d >= FLEE_SAFE) continue;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx > 49 || ny < 0 || ny > 49) continue;
+      const j = idx(nx, ny);
+      if (world.nav[j] === 1 || field[j] <= d) continue;
+      field[j] = d; queue.push(j);
+    }
+  }
+  threatCache = { world, tick: world.tick, field };
+  return field;
+}
+function fleeIntent(world: World, creep: SimCreep): CreepIntent {
+  creep.targetId = "flee";
+  if (world.hostiles.length === 0) return { type: "idle" };
+  const field = threatField(world);
+  const ramparts = new Set(world.room.structures.filter(s => s.type === "rampart").map(s => idx(s.x, s.y)));
+  const home = world.room.structures.find(s => s.type === "tower") ?? world.room.structures.find(s => s.type === "spawn");
+  const occupied = new Set<number>();
+  for (const c of world.creeps) if (c !== creep) occupied.add(idx(c.x, c.y));
+  const score = (x: number, y: number) => {
+    const i = idx(x, y);
+    return (ramparts.has(i) ? FLEE_SAFE : field[i]) * 10 - (home ? chebyshev(x, y, home.x, home.y) * 0.1 : 0);
+  };
+  let bx = creep.x, by = creep.y, best = score(creep.x, creep.y);
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    const nx = creep.x + dx, ny = creep.y + dy;
+    if ((!dx && !dy) || nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+    const j = idx(nx, ny);
+    if (world.nav[j] === 1 || occupied.has(j)) continue;
+    const sc = score(nx, ny);
+    if (sc > best) { best = sc; bx = nx; by = ny; }
+  }
+  if (bx === creep.x && by === creep.y) return { type: "idle" };
+  return { type: "move", dx: bx - creep.x, dy: by - creep.y };
+}
+
+// Stationary miner (mirrors bot/lib.js staticMine, 2026-12-10): a harvester standing on a
+// container beside its home source keeps mining whatever the policy picked; the overflow
+// drops into the container under it (world.ts). Only while transporters are hauling.
+function staticMineIntent(world: World, creep: SimCreep): CreepIntent | null {
+  if (creep.role !== "harvester" || !creep.homeId) return null;
+  if (inDanger(world, creep)) return null; // under threat the policy decides (it may flee)
+  if (!world.creeps.some(c => c.role === "transporter") || world.primaryStarvedTicks > STARVATION_GRACE) return null;
+  const src = world.room.sources.find(s => s.id === creep.homeId);
+  if (!src || chebyshev(creep.x, creep.y, src.x, src.y) > 1) return null;
+  const under = world.room.structures.find(s => s.type === "container" && s.x === creep.x && s.y === creep.y);
+  if (!under) return null;
+  creep.state = "harvesting";
+  creep.targetId = src.id;
+  const st = world.sourceEnergy.get(src.id);
+  if (st && st.energy > 0 && !st.blocked) return { type: "harvest", sourceId: src.id, transferTo: under.id };
+  return { type: "idle" }; // regenerating: wait in place (harvest's transferTo already banked the cargo)
+}
+
 export function macroIntent(world: World, creep: SimCreep, action: MacroAction): CreepIntent {
+  const stat = staticMineIntent(world, creep);
+  if (stat) return stat;
   const intent = macroIntentRaw(world, creep, action);
   // A DELIBERATE idle (nothing to do, target released) becomes a park-step
   // toward somewhere harmless; stuck-mid-work idles keep their place.
@@ -431,6 +532,7 @@ export function macroIntent(world: World, creep: SimCreep, action: MacroAction):
 
 function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): CreepIntent {
   switch (action) {
+    case "flee": return fleeIntent(world, creep);
     case "harvest": {
       creep.state = "harvesting";
       // Badly stuck: abandon the committed source and re-decide — maybe the

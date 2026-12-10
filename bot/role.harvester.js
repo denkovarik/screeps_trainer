@@ -3,8 +3,9 @@
 var lib = require('lib');
 var Q = require('q.harvester');
 
-var ACTIONS = ['harvest', 'deliver', 'upgrade'];
+var ACTIONS = ['harvest', 'deliver', 'upgrade', 'flee'];
 
 module.exports.run = function (creep) {
+  if (!creep.spawning && lib.staticMine(creep)) return;
   lib.runWithPolicy(creep, Q, ACTIONS, lib.sinkFree);
 };

@@ -12,6 +12,7 @@ import {
   BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, GENERALIST, HarvesterEnv, NUM_ACTIONS, NUM_STATES,
   TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, bestValid, isValidAction,
   stateNames, vocabFor, type ResetOptions,
+  defenseValue, reserveBonus, SPAWN_CHARGE, WEALTH_WEIGHTS,
 } from "./env.js";
 import { BodyEvolver } from "./evolve.js";
 import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js";
@@ -475,7 +476,7 @@ export class TrainingRun {
         const eps = learns(c.role) ? this.epsilon : 0;
         let action: number;
         if (Math.random() < eps) {
-          const valid = vocab.map((a, i) => isValidAction(c, a) ? i : -1).filter(i => i >= 0);
+          const valid = vocab.map((a, i) => isValidAction(c, a, s) ? i : -1).filter(i => i >= 0);
           action = valid.length > 0 ? valid[Math.floor(Math.random() * valid.length)] : 0;
         } else {
           action = bestValid(agent, s, c, vocab);
@@ -496,7 +497,12 @@ export class TrainingRun {
     for (const [id, opt] of this.options) {
       if (alive.has(id)) continue;
       const role = this.optionRoles.get(id) ?? "harvester";
-      if (learns(role)) agentFor(role).update(opt.state, opt.action, opt.reward, 0, true, opt.gammaPow);
+      // Killed by an invader (not old age): charge what the colony lost -- the creep's remaining value --
+      // so staying in harm's way is priced and running away can pay (learned fleeing, 2026-12-10).
+      const lost = this.env.world.killedNow.get(id) ?? 0;
+      this.env.world.killedNow.delete(id);
+      if (exploring) this.epReward -= lost * DEATH_WEIGHT;
+      if (learns(role)) agentFor(role).update(opt.state, opt.action, opt.reward - opt.gammaPow * lost * DEATH_WEIGHT, 0, true, opt.gammaPow);
       this.options.delete(id);
       this.optionRoles.delete(id);
     }
@@ -806,9 +812,20 @@ export class TrainingRun {
  *  (server.ts --policy) both step this, so what you watch is exactly what was scored: the ENDGAME setup, the
  *  best build order and defense plan, the governor hiring greedily every 25 ticks, builders scripted, every
  *  other creep taking its table's best valid action, no exploration and no learning. */
+// A creep killed by invaders costs its remaining value (bodyCost x ttl / lifespan) in energy, valued at the spawn
+// tier like the energy spent to make it (learned fleeing, 2026-12-10).
+export const DEATH_WEIGHT = SPAWN_CHARGE;
+
 export class GreedyLap {
-  total = 0;               // the creeps' summed reward, as the training score sums it
+  total = 0;               // the creeps' summed reward, as the training score sums it, + the defense stock's change
   ticks = 0;
+  private defensePrev = 0; // wall/rampart value last tick (env.defenseValue): no creep earns the tower's repairs,
+                           // so the lap adds the stock's change itself -- that is what lets defense plans compete
+  private spawnSpentPrev = 0;  // spawning charged (env SPAWN_CHARGE) and the reserve paid (env reserveBonus), the
+                               // same way: Dennis 2026-12-10, do more with less and keep energy banked
+  private towerSpentPrev = 0;
+  private killedPrev = 0;     // ...and creeps lost to invaders (their remaining value), as training charges them // ...and charges what the towers burn: the haulers were already paid for delivering
+                              // that energy (tower tier), so unpriced it made every tower repair count twice
   done = false;
   private readonly filling = new Map<string, boolean>();
 
@@ -824,6 +841,10 @@ export class GreedyLap {
     run.env.reset(opts.setup ?? ENDGAME);   // the same setup as the end-of-training showcase (no flicker)
     run.env.world.buildOrder = run.buildOrder.choose(run.env.world, false);   // the best order so far
     run.env.world.defensePlan = opts.plan ?? run.defense.choose(false);       // and the best defense plan
+    this.defensePrev = defenseValue(run.env.world);
+    this.towerSpentPrev = run.env.world.towerEnergySpent;
+    this.spawnSpentPrev = run.env.world.energySpentSpawning;
+    this.killedPrev = run.env.world.killedValue;
   }
 
   /** One world tick. Returns true when the lap is over (the episode ended or maxTicks reached). */
@@ -846,6 +867,17 @@ export class GreedyLap {
     }
     const r = env.stepAll(acts);
     for (const v of r.rewards.values()) this.total += v;
+    const dv = defenseValue(env.world);
+    this.total += dv - this.defensePrev;
+    this.defensePrev = dv;
+    this.total -= (env.world.towerEnergySpent - this.towerSpentPrev) * WEALTH_WEIGHTS.tower;
+    this.towerSpentPrev = env.world.towerEnergySpent;
+    this.total -= (env.world.energySpentSpawning - this.spawnSpentPrev) * SPAWN_CHARGE;
+    this.spawnSpentPrev = env.world.energySpentSpawning;
+    this.total += reserveBonus(env.world);
+    this.total -= (env.world.killedValue - this.killedPrev) * DEATH_WEIGHT;
+    this.killedPrev = env.world.killedValue;
+    env.world.killedNow.clear();   // nobody learns in a test lap
     this.ticks++;
     if (r.done || this.ticks >= this.maxTicks) this.done = true;
     return this.done;

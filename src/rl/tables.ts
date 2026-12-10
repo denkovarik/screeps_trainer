@@ -3,6 +3,7 @@
 // few episodes mid-run, so the live bot never waits for a full training run
 // to finish before getting smarter).
 import { DEFAULT_PLAN, describePlan, planFromJSON, planToJSON } from "./defense.js";
+import { DEFAULT_WORKFORCE, describeWorkforce, workforceFromJSON, workforceToJSON } from "./workforce.js";
 import fs from "node:fs";
 import path from "node:path";
 import { QLearner } from "./qlearn.js";
@@ -43,6 +44,7 @@ export function writeTables(quiet = false): void {
   writeBodies(quiet);
   writeBuildOrder(quiet);
   writeDefense(quiet);
+  writeWorkforce(quiet);
   for (const [policyFile, moduleFile] of POLICIES) {
     const src = path.resolve(process.cwd(), policyFile);
     if (!fs.existsSync(src)) continue;
@@ -80,14 +82,29 @@ function writeBuildOrder(quiet = false): void {
 }
 
 // The learned defense plan (policies/defense.json, saved by the trainer) -> bot/defense.js: who raises ramparts/
-// walls and how high (rl/defense.ts). towerRaise null = no cap. No file = the default plan, the sim's old behavior.
-function writeDefense(quiet = false): void {
+// walls and how high (rl/defense.ts). towerFloor null = full speed always. No file = the default plan, the sim's old behavior.
+// The learned workforce plan (policies/workforce.json) -> bot/workforce.js (rl/workforce.ts). No file = no caps.
+export function writeWorkforce(quiet = false): void {
+  const src = path.resolve(process.cwd(), "policies/workforce.json");
+  const out = path.resolve(process.cwd(), "bot/workforce.js");
+  const plan = workforceFromJSON(fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).plan
+                                                    : workforceToJSON(DEFAULT_WORKFORCE));
+  fs.writeFileSync(out, `// AUTO-GENERATED from policies/workforce.json — do not hand-edit.\n` +
+    `// The learned workforce plan (bot/governor.js): harvestWorkSlack = harvesters only while their WORK < the WORK that\n` +
+    `// drains every source x (1 + slack) (null = no cap); transporterMax / upgraderMax = headcount caps;\n` +
+    `// upgradeReserveGate = a 2nd+ upgrader only while containers/storage are at least this full (0..1).\n` +
+    `module.exports = ${JSON.stringify(workforceToJSON(plan))};\n`);
+  if (!quiet) console.log(`workforce plan written: bot/workforce.js (${describeWorkforce(plan)})`);
+}
+
+export function writeDefense(quiet = false): void {
   const src = path.resolve(process.cwd(), "policies/defense.json");
   const out = path.resolve(process.cwd(), "bot/defense.js");
   const plan = planFromJSON(fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).plan : planToJSON(DEFAULT_PLAN));
   fs.writeFileSync(out, `// AUTO-GENERATED from policies/defense.json — do not hand-edit.\n` +
     `// The learned defense plan: builderRaise = hits builders raise ramparts/walls to (0 = never), builderFirst =\n` +
-    `// before building sites, towerRaise = hits the tower raises them to (at least 10k, null = no cap).\n` +
+    `// before building sites, towerFloor = hits the tower raises them to at full speed (null = always full speed),\n` +
+    `// towerSlowEvery = above the floor, one tower repair every N ticks while spawn + extensions are full.\n` +
     `module.exports = ${JSON.stringify(planToJSON(plan))};\n`);
   if (!quiet) console.log(`defense plan written: bot/defense.js (${describePlan(plan)})`);
 }

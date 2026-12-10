@@ -5,6 +5,17 @@ var lib = require('lib');
 // pool ships). When the room can afford a champion, it wins over the
 // hand-shaped recipe — measured fitness beats my guesses.
 var BODIES = require('bodies');
+// The learned WORKFORCE PLAN (trainer src/rl/workforce.ts -> bot/workforce.js; Dennis 2026-12-10: do more with
+// less, keep a reserve): caps on top of the adaptive quotas. No file = the old behavior (no caps).
+var PLAN = { harvestWorkSlack: null, transporterMax: 10, upgraderMax: 5, upgradeReserveGate: 0 };
+try { PLAN = require('workforce'); } catch (e) { /* default plan */ }
+// WORK parts that drain every source exactly: capacity per 300-tick regen / 2 per WORK (5 for a 3000 source)
+function harvestWorkNeed(room) {
+  var need = 0;
+  var srcs = room.find(FIND_SOURCES);
+  for (var i = 0; i < srcs.length; i++) need += srcs[i].energyCapacity / ENERGY_REGEN_TIME / HARVEST_POWER;
+  return need;
+}
 
 // --- adaptive workforce (Dennis, 2026-07-12): every role's headcount ramps
 // up and down with measured NEED. Ranges are Dennis's:
@@ -246,12 +257,24 @@ module.exports.run = function (spawn) {
   var builderTarget = siteOpen ? BUILDER_CREW : (lib.repairNeeded(spawn.room) ? 1 : 0);
   var q = Memory.wfQuota;
 
+  // the workforce plan's caps (same rules as the trainer's rl/governor.ts)
+  var harvWork = 0;
+  for (var hn in Game.creeps) {
+    var hc = Game.creeps[hn];
+    if ((hc.memory.role || 'harvester') === 'harvester') harvWork += hc.getActiveBodyparts(WORK);
+  }
+  var slack = PLAN.harvestWorkSlack === null || PLAN.harvestWorkSlack === undefined ? Infinity : PLAN.harvestWorkSlack;
+  var harvCapped = harvWork >= harvestWorkNeed(spawn.room) * (1 + slack);
+  var tQuota = Math.min(q.transporter, PLAN.transporterMax || 10);
+  var uQuota = Math.min(q.upgrader, PLAN.upgraderMax || 5);
+  var uGate = counts.upgrader === 0 || lib.reserveFrac(spawn.room) >= (PLAN.upgradeReserveGate || 0);
+
   var role = null;
   if (counts.harvester < 2) role = 'harvester';
   else if (counts.builder < builderTarget) role = 'builder';
-  else if (buffersBuilt && counts.transporter < q.transporter) role = 'transporter';
-  else if (counts.harvester < q.harvester) role = 'harvester';
-  else if (counts.upgrader < q.upgrader) role = 'upgrader';
+  else if (buffersBuilt && counts.transporter < tQuota) role = 'transporter';
+  else if (counts.harvester < q.harvester && !harvCapped) role = 'harvester';
+  else if (counts.upgrader < uQuota && uGate) role = 'upgrader';
   if (!role) return;
 
   // Body budget (Dennis, 2026-07-12): spawn+extension CAPACITY, bounded by

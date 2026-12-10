@@ -49,6 +49,7 @@ export type SimCreep = {
   x: number;
   y: number;
   targetId: string;
+  homeId?: string;       // harvesters: permanent home source (balanced by WORK parts, kept while delivering)
   role: CreepRole;
   body: BodySpec;
   bodyCost: number;      // energy this build cost (upkeep = cost amortized over lifespan)

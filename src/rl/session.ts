@@ -17,6 +17,8 @@ import { BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, NUM_ACTIO
          setGeneralist } from "./env.js";
 import { QLearner } from "./qlearn.js";
 import { planFromJSON, type DefensePlan } from "./defense.js";
+import { workforceFromJSON, type WorkforcePlan } from "./workforce.js";
+import { setWorkforcePlan } from "./governor.js";
 import type { Policies } from "./trainer.js";
 
 export const DEFAULT_TICKS = 25_000;
@@ -81,6 +83,7 @@ export type Saved = {
   buildOrder?: { order: string[]; mean: number };    // policies/build_order.json
   buildPriority?: string[];                          // ... and the --build-priority it was trained with
   defense?: { plan: DefensePlan; mean: number };     // policies/defense.json
+  workforce?: { plan: WorkforcePlan; mean: number }; // policies/workforce.json
   loaded: string[];                                  // what was found, for the log line
 };
 
@@ -92,6 +95,22 @@ const TABLES: [keyof Policies, string, number, number][] = [
   ["general", "general_q.json", GENERAL_NUM_STATES, GENERAL_NUM_ACTIONS],
 ];
 
+/** Tables saved before learned fleeing (2026-12-10) had 12 states and no "flee" column. Carry them over: the safe
+ *  half (states 0..11) is the old table as it was; the danger half starts as a copy of it, and "flee" (the new last
+ *  column) starts just above the row's best value in danger states, so the greedy policy tries it until experience prices
+ *  it, and at the old optimism (unchoosable anyway) in safe ones. */
+export function migratePreFlee(old: QLearner, states: number, actions: number): QLearner | null {
+  if (old.numStates * 2 !== states || old.numActions + 1 !== actions) return null;
+  const q = new QLearner(states, actions, old.alpha, old.gamma);
+  const half = old.numStates, n = old.numActions;
+  for (let s = 0; s < states; s++) {
+    const row = old.q.slice((s % half) * n, (s % half) * n + n);
+    for (let a = 0; a < n; a++) q.q[s * actions + a] = row[a];
+    q.q[s * actions + n] = s >= half ? Math.max(...row) + 1 : 10;
+  }
+  return q;
+}
+
 /** Everything a run can start from in `dir` (policies/, policies/final/, a branch dir). Tables of a stale
  *  shape (an older state layout) are skipped: they would silently misbehave. Missing files are fine. */
 export function loadSaved(dir: string, log = true): Saved {
@@ -100,7 +119,11 @@ export function loadSaved(dir: string, log = true): Saved {
   const has = (f: string) => fs.existsSync(path.join(dir, f));
   for (const [key, file, states, actions] of TABLES) {
     if (!has(file)) continue;
-    const q = QLearner.fromJSON(read(file));
+    let q: QLearner = QLearner.fromJSON(read(file));
+    if (q.numStates !== states || q.numActions !== actions) {
+      const m = migratePreFlee(q, states, actions);
+      if (m) { if (log) console.log(`${file}: carried over from the pre-flee layout (danger states + flee action)`); q = m; }
+    }
     if (q.numStates !== states || q.numActions !== actions) {
       if (log) console.log(`ignoring ${path.join(dir, file)}: stale table shape`);
       continue;
@@ -120,6 +143,11 @@ export function loadSaved(dir: string, log = true): Saved {
     out.defense = { plan: planFromJSON(d.plan), mean: d.meanReward ?? 0 };
     out.loaded.push("defense plan");
   }
+  if (has("workforce.json")) {
+    const d = read("workforce.json");
+    out.workforce = { plan: workforceFromJSON(d.plan), mean: d.meanReward ?? 0 };
+    out.loaded.push("workforce plan");
+  }
   if (log) console.log(`loaded from ${dir}: ${out.loaded.join(", ") || "nothing"}`);
   return out;
 }
@@ -133,6 +161,7 @@ export function applySaved(run: {
   if (s.bodies) run.evolver.pools = s.bodies;
   if (s.buildOrder) run.buildOrder.pool = [{ order: s.buildOrder.order, sum: s.buildOrder.mean, n: 1 }];
   if (s.defense) run.defense.pool = [{ plan: s.defense.plan, sum: s.defense.mean, n: 1 }];
+  if (s.workforce) setWorkforcePlan(s.workforce.plan);   // the governor's caps (sim and bot follow the same plan)
   // the saved build priority applies unless this command line set one (--build-priority, "none" included)
   if (s.buildPriority?.length && process.env.BUILD_PRIORITY === undefined) {
     setBuildPriority(s.buildPriority);

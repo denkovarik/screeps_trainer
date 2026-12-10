@@ -24,7 +24,14 @@ export function frameFromSim(room: RoomExport, snap: SimSnapshot | null): RoomFr
   const creeps: FrameCreep[] = (snap?.creeps ?? []).map(c => {
     // this tick's work beam, from the creep's state and target (range 3 for work, 1 for harvest)
     let action: FrameAction | undefined;
-    if ((c.store ?? 0) > 0) {
+    // mining: in the harvesting state, beside a source with energy and with room to carry (or parked on a
+    // container, where the overflow goes) -- the source it's working is its target, else the nearest beside it
+    if (c.state === "harvesting") {
+      const src = sources.find(s => s.id === c.targetId && cheb(c.x, c.y, s.x, s.y) <= 1)
+        ?? sources.find(s => cheb(c.x, c.y, s.x, s.y) <= 1);
+      if (src && src.energy > 0 && !src.blocked) action = { kind: "harvest", x: src.x, y: src.y };
+    }
+    if (!action && (c.store ?? 0) > 0) {
       if (c.state === "upgrading") {
         const d = cheb(c.x, c.y, ctrl.x, ctrl.y);
         if (d >= 1 && d <= 3) action = { kind: "upgrade", x: ctrl.x, y: ctrl.y };
