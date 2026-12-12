@@ -3,7 +3,8 @@
 var lib = require('lib');
 var Q = require('q.harvester');
 
-var ACTIONS = ['harvest', 'deliver', 'upgrade', 'flee'];
+// 'hbuild' = the trainer's harvester "build": a construction site, else the controller (2026-12-11)
+var ACTIONS = ['harvest', 'feed', 'bank', 'upgrade', 'hbuild', 'flee'];
 
 module.exports.run = function (creep) {
   if (!creep.spawning && lib.staticMine(creep)) return;

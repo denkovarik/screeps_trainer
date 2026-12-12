@@ -94,6 +94,9 @@ run.onEpisodeEnd = (s) => {
   }
 };
 
+// The starting tables set the bar: only a test lap that beats them is saved (trainer.ts seedBestFromStart)
+if (cont && !solo) console.log(`starting tables score ${run.seedBestFromStart()} (2 test laps): the bar to beat`);
+
 const t0 = performance.now();
 while (!run.finished) run.tick();
 const secs = (performance.now() - t0) / 1000;
@@ -145,10 +148,16 @@ if (solo) {
   run.saveHarvesterPolicy(out);
   console.log(`\npolicy saved: ${out}  (trained in ${secs.toFixed(1)}s; other policy files untouched)`);
 } else {
-  const saved = run.saveBestPolicies(path.dirname(out));
   run.saveFinalPolicies(path.join(path.dirname(out), "final"));
   console.log("the final tables (end of the run) are in policies/final/");
-  saveBodies();
-  console.log(`\nBEST policies saved (episode ${saved.episode}, test score ${saved.score}): ` +
-              `policies/{harvester,upgrader,builder,transporter}_q.json + bodies.json  (trained in ${secs.toFixed(1)}s)`);
+  if (cont && run.best?.episode === 0) {
+    // nothing beat the starting tables: leave policies/ exactly as it was (tables, bodies, build order, defense)
+    console.log(`\nNO IMPROVEMENT: no test lap beat the starting tables (${run.best.score}); policies/ left as it was` +
+                `  (trained in ${secs.toFixed(1)}s)`);
+  } else {
+    const saved = run.saveBestPolicies(path.dirname(out));
+    saveBodies();
+    console.log(`\nBEST policies saved (episode ${saved.episode}, test score ${saved.score}): ` +
+                `policies/{harvester,upgrader,builder,transporter}_q.json + bodies.json  (trained in ${secs.toFixed(1)}s)`);
+  }
 }

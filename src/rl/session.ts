@@ -13,10 +13,10 @@ import {
   applyInvaderArgs, BUILD_PRIORITY, parseBuildPriority, setBuildPriority, setContainerDecay, setContainerPlacementMode, setContainerSpacing, setContainerTarget,
   setInvadersEnabled, setRepairSink, setTowerTarget, setUnifiedSlots,
 } from "../sim/world.js";
-import { BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, NUM_ACTIONS, NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS,
+import { BASE_STATES, SAFE_STATES, BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, NUM_ACTIONS, NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS,
          setGeneralist } from "./env.js";
 import { QLearner } from "./qlearn.js";
-import { planFromJSON, type DefensePlan } from "./defense.js";
+import { describeBuilderWalls, describeTowerFloor, parseBuilderWalls, parseTowerFloor, planFromJSON, setBuilderWalls, setTowerFloor, type DefensePlan } from "./defense.js";
 import { workforceFromJSON, type WorkforcePlan } from "./workforce.js";
 import { setWorkforcePlan } from "./governor.js";
 import type { Policies } from "./trainer.js";
@@ -59,6 +59,33 @@ export function parseRunArgs(argv: string[]): RunArgs {
     setBuildPriority(p);
     rest = rest.filter((_, j) => j !== b && (inline || j !== b + 1));
   }
+  // --builder-walls off|<hits>|learn (rl/defense.ts): do builders raise ramparts/walls? Default off.
+  const w = rest.findIndex(a => a === "--builder-walls" || a.startsWith("--builder-walls="));
+  if (w >= 0) {
+    const inline = rest[w].includes("=");
+    const v = inline ? rest[w].slice("--builder-walls=".length) : rest[w + 1];
+    const p = parseBuilderWalls(v);
+    if (!v || p === undefined) {
+      console.error(`--builder-walls needs off, a hit count (e.g. 10000), or learn; got: ${v ?? "nothing"}`);
+      process.exit(1);
+    }
+    setBuilderWalls(p);
+    rest = rest.filter((_, j) => j !== w && (inline || j !== w + 1));
+  }
+  // --tower-floor <hits>|learn (rl/defense.ts): the tower keeps ramparts/walls at least this high. Default 30k.
+  const t = rest.findIndex(a => a === "--tower-floor" || a.startsWith("--tower-floor="));
+  if (t >= 0) {
+    const inline = rest[t].includes("=");
+    const v = inline ? rest[t].slice("--tower-floor=".length) : rest[t + 1];
+    const p = parseTowerFloor(v);
+    if (!v || p === undefined) {
+      console.error(`--tower-floor needs a hit count of at least 10000, or learn; got: ${v ?? "nothing"}`);
+      process.exit(1);
+    }
+    setTowerFloor(p);
+    rest = rest.filter((_, j) => j !== t && (inline || j !== t + 1));
+  }
+  console.log(`builders on walls/ramparts: ${describeBuilderWalls()}; tower floor: ${describeTowerFloor()}`);
   if (BUILD_PRIORITY.length) console.log(`build priority: ${BUILD_PRIORITY.join(" > ")} first, then the learned build order`);
   const room = rest.find(a => a.endsWith(".json") && !a.startsWith("--")) ?? newestLiveRoom();
   return { room, ticks, rest: rest.filter(a => a !== room) };
@@ -95,20 +122,37 @@ const TABLES: [keyof Policies, string, number, number][] = [
   ["general", "general_q.json", GENERAL_NUM_STATES, GENERAL_NUM_ACTIONS],
 ];
 
-/** Tables saved before learned fleeing (2026-12-10) had 12 states and no "flee" column. Carry them over: the safe
- *  half (states 0..11) is the old table as it was; the danger half starts as a copy of it, and "flee" (the new last
- *  column) starts just above the row's best value in danger states, so the greedy policy tries it until experience prices
- *  it, and at the old optimism (unchoosable anyway) in safe ones. */
-export function migratePreFlee(old: QLearner, states: number, actions: number): QLearner | null {
-  if (old.numStates * 2 !== states || old.numActions + 1 !== actions) return null;
-  const q = new QLearner(states, actions, old.alpha, old.gamma);
-  const half = old.numStates, n = old.numActions;
-  for (let s = 0; s < states; s++) {
-    const row = old.q.slice((s % half) * n, (s % half) * n + n);
-    for (let a = 0; a < n; a++) q.q[s * actions + a] = row[a];
-    q.q[s * actions + n] = s >= half ? Math.max(...row) + 1 : 10;
+/** Brings an older table up to today's layout, one step at a time (2026-12-11). Rows: a 24-state table (before the
+ *  haulers bit) becomes 48 -- both the no-haulers and the haulers copy start as the old row. Columns, by role:
+ *  upgrader [refuel, upgrade, flee] / builder [refuel, build, deliver, upgrade, flee] -> refuel becomes stored +
+ *  harvest; harvester [harvest, deliver, upgrade, flee] or [.., build, flee] -> [harvest, feed, bank, upgrade, build,
+ *  flee] with feed and bank starting at deliver's value and build at upgrade's. Null when it doesn't fit any step. */
+export function migrateTable(key: string, old: QLearner, states: number, actions: number): QLearner | null {
+  let q = old;
+  if (q.numStates * 2 === states && q.numStates === SAFE_STATES) {
+    const r = new QLearner(states, q.numActions, q.alpha, q.gamma);
+    const half = q.numStates / 2, n = q.numActions;
+    for (let s = 0; s < states; s++) {
+      const d = s >= SAFE_STATES ? 1 : 0, base = s % BASE_STATES;
+      r.q.set(q.q.slice((d * half + base) * n, (d * half + base) * n + n), s * n);
+    }
+    q = r;
   }
-  return q;
+  if (q.numStates !== states) return null;
+  const remap = (cols: number[]) => {
+    const r = new QLearner(states, cols.length, q.alpha, q.gamma);
+    for (let s = 0; s < states; s++) cols.forEach((c, a) => { r.q[s * cols.length + a] = q.q[s * q.numActions + c]; });
+    return r;
+  };
+  if ((key === "upgrader" || key === "builder") && q.numActions + 1 === actions) q = remap([0, ...Array.from({ length: q.numActions }, (_, i) => i)]);
+  if (key === "harvester" && q.numActions === 4 && actions === 6) q = remap([0, 1, 1, 2, 2, 3]);
+  if (key === "harvester" && q.numActions === 5 && actions === 6) q = remap([0, 1, 1, 2, 3, 4]);
+  // feed/bank start tied at deliver's value; break the tie with a 1-point nudge the table can unlearn: bank where a
+  // transporter is alive (it'll move the energy on), feed where none is (nobody else will)
+  if (key === "harvester" && old.numActions < 6 && actions === 6) {
+    for (let s = 0; s < states; s++) q.q[s * 6 + ((s % SAFE_STATES) >= BASE_STATES ? 1 : 2)] -= 1;
+  }
+  return q.numActions === actions ? q : null;
 }
 
 /** Everything a run can start from in `dir` (policies/, policies/final/, a branch dir). Tables of a stale
@@ -121,8 +165,8 @@ export function loadSaved(dir: string, log = true): Saved {
     if (!has(file)) continue;
     let q: QLearner = QLearner.fromJSON(read(file));
     if (q.numStates !== states || q.numActions !== actions) {
-      const m = migratePreFlee(q, states, actions);
-      if (m) { if (log) console.log(`${file}: carried over from the pre-flee layout (danger states + flee action)`); q = m; }
+      const m = migrateTable(key, q, states, actions);
+      if (m) { if (log) console.log(`${file}: carried over to the current layout (${q.numStates}x${q.numActions} -> ${states}x${actions})`); q = m; }
     }
     if (q.numStates !== states || q.numActions !== actions) {
       if (log) console.log(`ignoring ${path.join(dir, file)}: stale table shape`);

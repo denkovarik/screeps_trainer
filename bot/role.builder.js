@@ -5,8 +5,17 @@
 // With nothing to build, it falls back to the TRAINED harvester brain.
 var lib = require('lib');
 var Qh = require('q.harvester');
+var Qb = require('q.builder');
 
-var HARVESTER_ACTIONS = ['harvest', 'deliver', 'upgrade', 'flee'];
+// WHERE to fill is LEARNED (q.builder, 2026-12-11): column 0 = stored (container/storage), 1 = harvest (a source).
+// The state as the trainer's builder sees it: context bit = there's building/repair work, bit3 = at the controller.
+function fill(creep) {
+  var s = lib.stateOf(creep, 1);
+  var n = Qb.length / 48;
+  if (Qb[s * n + 1] > Qb[s * n]) lib.macros.harvest(creep); else lib.macros.stored(creep);
+}
+
+var HARVESTER_ACTIONS = ['harvest', 'feed', 'bank', 'upgrade', 'hbuild', 'flee'];
 
 module.exports.run = function (creep) {
   if (creep.spawning) return;
@@ -18,10 +27,10 @@ module.exports.run = function (creep) {
     else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) creep.memory.filling = false;
     if (creep.memory.filling === undefined) creep.memory.filling = used === 0;
 
-    // Fill from whatever's closest: container, storage, or a source. Working: something about to decay away
+    // Fill where the builder table says (fill(): stored or harvest). Working: something about to decay away
     // is repaired first (lib.doUrgentRepair), otherwise build.
     // (learned defense plan, builderFirst: raise ramparts/walls under builderRaise before building)
-    if (creep.memory.filling) lib.macros.refuel(creep);
+    if (creep.memory.filling) fill(creep);
     else if (!lib.doUrgentRepair(creep) && !(lib.DEFENSE.builderFirst && lib.doDefenseRepair(creep))) lib.macros.build(creep);
     return;
   }
@@ -32,7 +41,7 @@ module.exports.run = function (creep) {
     if (has === 0) creep.memory.filling = true;
     else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) creep.memory.filling = false;
     if (creep.memory.filling === undefined) creep.memory.filling = has === 0;
-    if (creep.memory.filling) lib.macros.refuel(creep);
+    if (creep.memory.filling) fill(creep);
     else if (!lib.doUrgentRepair(creep)) lib.doDefenseRepair(creep);
     return;
   }
@@ -47,7 +56,7 @@ module.exports.run = function (creep) {
     else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) creep.memory.filling = false;
     if (creep.memory.filling === undefined) creep.memory.filling = carried === 0;
 
-    if (creep.memory.filling) lib.macros.refuel(creep);
+    if (creep.memory.filling) fill(creep);
     else lib.macros.repair(creep);
     return;
   }

@@ -1,10 +1,9 @@
-// Upgrader: feed the controller. Refueling goes to whatever is closer — a
-// usable source or a container/storage with energy (so a blocked or far
-// source loses to a nearby buffer). Decisions come from q.upgrader.
+// Upgrader: feed the controller. Where it gets energy is LEARNED (2026-12-11): "stored" withdraws from a
+// container/storage, "harvest" mines a source. Decisions come from q.upgrader.
 var lib = require('lib');
 var Q = require('q.upgrader');
 
-var ACTIONS = ['refuel', 'upgrade', 'flee'];
+var ACTIONS = ['stored', 'harvest', 'upgrade', 'flee'];
 
 module.exports.run = function (creep) {
   lib.runWithPolicy(creep, Q, ACTIONS, lib.storedAvail);

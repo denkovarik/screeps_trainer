@@ -249,29 +249,39 @@ export function scriptedGovernor(
   return null;
 }
 
-// The SCRIPTED builder (Dennis's call — training builders is a fool's
-// errand): while a site exists, fill up then build, edge-triggered like the
-// classic fill cycle; with nothing to build, act on the trained HARVESTER
-// table. Returns an index into BUILDER_ACTIONS
-// ["harvest", "build", "deliver", "upgrade"].
+// The SCRIPTED builder (Dennis's call -- training builders is a fool's errand): while a site exists, fill up then
+// build, edge-triggered like the classic fill cycle; with nothing to build, act on the trained HARVESTER table.
+// WHERE it fills is learned (Dennis, 2026-12-11): the builder table picks STORED (container/storage) or HARVEST (a
+// source) -- greedily here; the trainer explores it (builderFillPhase). Returns an index into BUILDER_ACTIONS
+// ["stored", "harvest", "build", "deliver", "upgrade", "flee"].
+export const BUILDER_FILL_ACTIONS = [0, 1];
+function builderWorkOpen(env: HarvesterEnv): boolean {
+  return env.world.constructionSites.some(st => st.progress < st.cost)
+    || repairTargets(env.world, false).length > 0
+    || defenseTargets(env.world, planOf(env.world).builderRaise).length > 0;   // learned plan: builders raise defenses
+}
+/** True when this builder is in the fill half of its scripted cycle (call after scriptedBuilderAction). */
+export function builderFillPhase(env: HarvesterEnv, creep: SimCreep, filling: Map<string, boolean>): boolean {
+  return builderWorkOpen(env) && filling.get(creep.id) === true;
+}
 export function scriptedBuilderAction(
   env: HarvesterEnv,
   creep: SimCreep,
   harvester: QLearner,
   filling: Map<string, boolean>,
+  builder?: QLearner,
 ): number {
-  // work = a site to build or something to repair (builders keep their fill/work cycle for both)
-  const anyOpen = env.world.constructionSites.some(st => st.progress < st.cost)
-    || repairTargets(env.world, false).length > 0
-    || defenseTargets(env.world, planOf(env.world).builderRaise).length > 0;   // learned plan: builders raise defenses
-  if (anyOpen) {
+  if (builderWorkOpen(env)) {
     if (creep.store === 0) filling.set(creep.id, true);
     else if (creep.store >= creep.storeCapacity) filling.set(creep.id, false);
     if (!filling.has(creep.id)) filling.set(creep.id, creep.store === 0);
-    return filling.get(creep.id) ? 0 : 1; // refuel : build
+    if (!filling.get(creep.id)) return 2;                            // build
+    if (!builder) return 0;                                          // no table: stored
+    const s = env.stateOf(creep);
+    return builder.q[s * builder.numActions + 1] > builder.q[s * builder.numActions] ? 1 : 0;
   }
   // No site: the harvester policy decides (its actions map onto builder
-  // action indices: harvest->0, deliver->2, upgrade->3, flee->4), masked like every policy choice.
+  // action indices: harvest->1, feed/bank->3 (deliver), upgrade->4, build->2, flee->5), masked like every policy choice.
   const a = bestValid(harvester, env.stateOf(creep, "harvester"), creep, HARVESTER_ACTIONS);
-  return [0, 2, 3, 4][a];
+  return [1, 3, 3, 4, 2, 5][a];
 }

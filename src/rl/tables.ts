@@ -2,16 +2,19 @@
 // Used by the codegen CLI and by training CHECKPOINTS (tables refresh every
 // few episodes mid-run, so the live bot never waits for a full training run
 // to finish before getting smarter).
-import { DEFAULT_PLAN, describePlan, planFromJSON, planToJSON } from "./defense.js";
+import { DEFAULT_PLAN, describePlan, pinBuilder, planFromJSON, planToJSON } from "./defense.js";
 import { DEFAULT_WORKFORCE, describeWorkforce, workforceFromJSON, workforceToJSON } from "./workforce.js";
 import fs from "node:fs";
 import path from "node:path";
 import { QLearner } from "./qlearn.js";
+import { migrateTable } from "./session.js";
+import { BUILDER_NUM_ACTIONS, NUM_ACTIONS, NUM_STATES, TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS } from "./env.js";
 
 const POLICIES: [string, string][] = [
   ["policies/harvester_q.json", "bot/q.harvester.js"],
   ["policies/upgrader_q.json", "bot/q.upgrader.js"],
   ["policies/transporter_q.json", "bot/q.transporter.js"],
+  ["policies/builder_q.json", "bot/q.builder.js"],
 ];
 
 // The WHOLE gene pool -> a bot module (Dennis, 2026-07-12): the server
@@ -48,7 +51,12 @@ export function writeTables(quiet = false): void {
   for (const [policyFile, moduleFile] of POLICIES) {
     const src = path.resolve(process.cwd(), policyFile);
     if (!fs.existsSync(src)) continue;
-    const q = QLearner.fromJSON(JSON.parse(fs.readFileSync(src, "utf8")));
+    let q = QLearner.fromJSON(JSON.parse(fs.readFileSync(src, "utf8")));
+    // a table from before "refuel" was split (stored + harvest): carry it over exactly as training does
+    const key = path.basename(policyFile).replace("_q.json", "");
+    const want = key === "upgrader" ? UPGRADER_NUM_ACTIONS : key === "builder" ? BUILDER_NUM_ACTIONS
+      : key === "harvester" ? NUM_ACTIONS : TRANSPORTER_NUM_ACTIONS;
+    if (q.numStates !== NUM_STATES || q.numActions !== want) q = migrateTable(key, q, NUM_STATES, want) ?? q;
     const values = Array.from(q.q, v => Math.round(v * 1000) / 1000);
     const code =
       `// AUTO-GENERATED from ${policyFile} — do not hand-edit.\n` +
@@ -100,7 +108,8 @@ export function writeWorkforce(quiet = false): void {
 export function writeDefense(quiet = false): void {
   const src = path.resolve(process.cwd(), "policies/defense.json");
   const out = path.resolve(process.cwd(), "bot/defense.js");
-  const plan = planFromJSON(fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).plan : planToJSON(DEFAULT_PLAN));
+  // --builder-walls / BUILDER_WALLS pins the builder genes (rl/defense.ts): off by default
+  const plan = pinBuilder(planFromJSON(fs.existsSync(src) ? JSON.parse(fs.readFileSync(src, "utf8")).plan : planToJSON(DEFAULT_PLAN)));
   fs.writeFileSync(out, `// AUTO-GENERATED from policies/defense.json — do not hand-edit.\n` +
     `// The learned defense plan: builderRaise = hits builders raise ramparts/walls to (0 = never), builderFirst =\n` +
     `// before building sites, towerFloor = hits the tower raises them to at full speed (null = always full speed),\n` +

@@ -281,6 +281,9 @@ function staticMine(creep) {
     return s.structureType === STRUCTURE_CONTAINER;
   })[0];
   if (!under) return false;
+  // container full and no room for another swing: let the trained policy decide (mirrors the trainer, 2026-12-11)
+  if (under.store.getFreeCapacity(RESOURCE_ENERGY) === 0 &&
+      creep.store.getFreeCapacity(RESOURCE_ENERGY) < creep.getActiveBodyparts(WORK) * HARVEST_POWER) return false;
   creep.memory.srcId = src.id;
   if (src.energy > 0) {
     // Harvest and transfer run in separate action pipelines, so both happen this tick. Unload
@@ -338,9 +341,44 @@ function transporterAlive() {
   return false;
 }
 
+// A harvester's BUILD (2026-12-11, mirrors the trainer): a construction site (the builders' pick), else the controller.
+function doHarvesterBuild(creep) {
+  if (!pickSite(creep)) { doUpgrade(creep); return; }
+  doBuild(creep);
+}
+
+// FEED / BANK (the harvester's learned choice, 2026-12-11; mirrors src/sim/macros.ts): the nearest spawn/extension
+// (feed) or container/storage/tower (bank) with free space; none of that kind -> the other kind.
+var FEED_TYPES = [STRUCTURE_SPAWN, STRUCTURE_EXTENSION];
+var BANK_TYPES = [STRUCTURE_CONTAINER, STRUCTURE_STORAGE, STRUCTURE_TOWER];
+function nearestWithRoom(creep, types) {
+  return creep.pos.findClosestByPath(FIND_STRUCTURES, { filter: function (s) {
+    return types.indexOf(s.structureType) !== -1 && s.store && s.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
+      (s.my || s.structureType === STRUCTURE_CONTAINER);
+  } });
+}
+function putEnergy(creep, first, second) {
+  var t = nearestWithRoom(creep, first) || nearestWithRoom(creep, second);
+  if (!t) return;
+  if (creep.transfer(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
+}
+function doFeed(creep) { putEnergy(creep, FEED_TYPES, BANK_TYPES); }
+function doBank(creep) { putEnergy(creep, BANK_TYPES, FEED_TYPES); }
+
+// Where a delivery goes (2026-12-11, mirrors src/sim/macros.ts pickDeliveryTarget): every structure with free space
+// scores rank x 0.95^tiles -- spawn/extensions 1.0, container/storage/tower 0.7 -- and the best wins.
+var DELIVER_RANK = { spawn: 1.0, extension: 1.0, container: 0.7, storage: 0.7, tower: 0.7 };
 function doDeliver(creep) {
-  var shortHaul = transporterAlive() && (Memory.starvedTicks || 0) <= STARVATION_GRACE;
-  var t = findByOrder(creep, shortHaul ? SHORT_HAUL_ORDER : DELIVER_ORDER, true);
+  var best = null, bestScore = 0;
+  var list = creep.room.find(FIND_STRUCTURES, { filter: function (s) {
+    return DELIVER_RANK[s.structureType] !== undefined && s.store && s.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
+      (s.my || s.structureType === STRUCTURE_CONTAINER);
+  } });
+  for (var i = 0; i < list.length; i++) {
+    var sc = DELIVER_RANK[list[i].structureType] * Math.pow(0.95, creep.pos.getRangeTo(list[i]));
+    if (sc > bestScore) { bestScore = sc; best = list[i]; }
+  }
+  var t = best;
   if (!t) return;
   if (creep.transfer(t, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, t);
 }
@@ -493,6 +531,18 @@ function doUpgrade(creep) {
 // Refuel: grab energy from whatever is genuinely closer — a usable source,
 // or a container/storage holding energy. A blocked/empty source loses to a
 // nearby buffer automatically (FIND_SOURCES_ACTIVE skips empty ones).
+// STORED (learned choice, 2026-12-11): withdraw from the nearest container/storage holding energy; nothing stored
+// anywhere -> mine instead. Mirrors src/sim/macros.ts "stored".
+function doStored(creep) {
+  var buf = creep.pos.findClosestByPath(FIND_STRUCTURES, { filter: function (s) {
+    return BUFFER_TYPES.indexOf(s.structureType) !== -1 &&
+      s.store && s.store.getUsedCapacity(RESOURCE_ENERGY) > 0;
+  } });
+  if (!buf) { doHarvest(creep); return; }
+  delete creep.memory.srcId;   // not holding a harvest slot
+  if (creep.withdraw(buf, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) smartMove(creep, buf);
+}
+
 function doRefuel(creep) {
   var src = pickSource(creep);
   var buf = creep.pos.findClosestByPath(FIND_STRUCTURES, { filter: function (s) {
@@ -695,6 +745,10 @@ var MACROS = {
   deliver: doDeliver,
   withdraw: doWithdraw,
   refuel: doRefuel,
+  stored: doStored,
+  hbuild: doHarvesterBuild,
+  feed: doFeed,
+  bank: doBank,
   build: doBuild,
   repair: doRepair,
   upgrade: doUpgrade,
@@ -708,12 +762,21 @@ var MACROS = {
 function stateOf(creep, contextBit, bit3Fn) {
   var cap = creep.store.getCapacity(RESOURCE_ENERGY);
   var used = creep.store.getUsedCapacity(RESOURCE_ENERGY);
-  var carry = used === 0 ? 0 : used < cap ? 1 : 2;
+  // "full" for a creep with WORK = the next harvest swing no longer fits (mirrors src/rl/env.ts carryBucket)
+  var work = creep.getActiveBodyparts(WORK);
+  var swing = work > 0 ? work * HARVEST_POWER : 1;
+  var carry = used === 0 ? 0 : cap - used < swing ? 2 : 1;
   var bit3 = bit3Fn
     ? (bit3Fn(creep.room) ? 1 : 0)
     : (creep.room.controller && creep.pos.inRangeTo(creep.room.controller, 3) ? 1 : 0);
-  var danger = inDanger(creep) ? 1 : 0;   // states 12..23: the same situations under threat
-  return danger * 12 + (carry * 2 + contextBit) * 2 + bit3;
+  var danger = inDanger(creep) ? 1 : 0;   // states 24..47: the same situations under threat
+  var haulers = transporterAlive() ? 1 : 0;   // 12..23 (and 36..47): a transporter is alive (mirrors rl/env.ts)
+  // a TRANSPORTER sees "spawn + extensions at least half full" in that bit instead (mirrors rl/env.ts SPAWN_LOW_FRAC)
+  if (creep.memory.role === 'transporter') {
+    var cap2 = creep.room.energyCapacityAvailable;
+    haulers = cap2 > 0 && creep.room.energyAvailable < 0.5 * cap2 ? 0 : 1;
+  }
+  return danger * 24 + haulers * 12 + (carry * 2 + contextBit) * 2 + bit3;
 }
 
 // Action validity: an empty creep cannot SPEND energy, a full one cannot
@@ -721,8 +784,8 @@ function stateOf(creep, contextBit, bit3Fn) {
 // (e.g. "upgrade" with an empty store returns ERR_NOT_ENOUGH_RESOURCES
 // before the range check, so the creep neither works nor moves — forever).
 var ACTION_KIND = {
-  upgrade: 'spend', build: 'spend', deliver: 'spend', fill: 'spend', balance: 'spend',
-  harvest: 'gain', withdraw: 'gain', refuel: 'gain', loadup: 'gain'
+  upgrade: 'spend', build: 'spend', hbuild: 'spend', feed: 'spend', bank: 'spend', deliver: 'spend', fill: 'spend', balance: 'spend',
+  harvest: 'gain', withdraw: 'gain', refuel: 'gain', loadup: 'gain', stored: 'gain'
 };
 
 function validAction(creep, name) {
@@ -772,8 +835,23 @@ function runWithPolicy(creep, table, actions, contextFn, bit3Fn) {
 // an adjacent creep is visibly stuck (its smartMove counter is rising).
 // This is what breaks single-file jams: the blockers drift aside, the
 // movers flow through, and everyone re-converges on their targets after.
+// A creep that did WORK this tick (harvest, upgrade, build, repair, transfer, withdraw returned OK) holds its tile:
+// miners on the top source's road-side spots kept getting shoved off by stuck haulers (Dennis, 2026-12-11). Same
+// rule as the trainer (src/sim/world.ts yielding). Creep objects are rebuilt every tick, so the flag is per tick.
+if (!Creep.prototype._workFlagWrapped) {
+  ['harvest', 'upgradeController', 'build', 'repair', 'transfer', 'withdraw'].forEach(function (fn) {
+    var orig = Creep.prototype[fn];
+    Creep.prototype[fn] = function () {
+      var r = orig.apply(this, arguments);
+      if (r === OK) this._working = true;
+      return r;
+    };
+  });
+  Creep.prototype._workFlagWrapped = true;
+}
+
 function yieldToNeighbors(creep) {
-  if (creep.spawning || creep.fatigue > 0) return;
+  if (creep.spawning || creep.fatigue > 0 || creep._working) return;
   var m = creep.memory;
   var moved = m._ypx !== creep.pos.x || m._ypy !== creep.pos.y;
   m._ypx = creep.pos.x;
@@ -900,6 +978,7 @@ module.exports = {
   parkIdle: parkIdle,
   sinkFree: sinkFree,
   storedAvail: storedAvail,
+  stateOf: stateOf,
   siteExists: siteExists,
   repairNeeded: repairNeeded,
   DEFENSE: DEFENSE,

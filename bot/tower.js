@@ -19,8 +19,18 @@
 var lib = require('lib');
 
 var DEFENSE_RESERVE = 500; // energy kept back for shooting
+var WALL_KEEP = 0.8;       // walls/ramparts only while the tower is above 80% full (mirrors the trainer)
 var RAMPART_DECAY = 300;   // a rampart at or below this is lost at its next decay tick
 var REPAIR_URGENT = 0.5;
+
+var SURPLUS_RESERVE = 0.5;
+var SURPLUS_MAX_PENDING = 1000;
+function surplus(room) {
+  if (room.energyAvailable < room.energyCapacityAvailable || lib.reserveFrac(room) < SURPLUS_RESERVE) return false;
+  var pending = 0, sites = room.find(FIND_MY_CONSTRUCTION_SITES);
+  for (var i = 0; i < sites.length; i++) pending += sites[i].progressTotal - sites[i].progress;
+  return pending < SURPLUS_MAX_PENDING;
+}
 
 module.exports.run = function (tower) {
   var hostile = tower.pos.findClosestByRange(FIND_HOSTILE_CREEPS);
@@ -65,5 +75,16 @@ module.exports.run = function (tower) {
   if (!dying && lowestAbove && (!target || (target !== lowestDefense && worstFrac >= REPAIR_URGENT)) &&
       tower.room.energyAvailable >= tower.room.energyCapacityAvailable &&
       Game.time % lib.slowInterval(plan.towerSlowEvery || 5, lib.reserveFrac(tower.room)) === 0) target = lowestAbove;
-  if (target && (dying || tower.store.getUsedCapacity(RESOURCE_ENERGY) > DEFENSE_RESERVE)) tower.repair(target);
+  // SURPLUS MODE (2026-12-11, mirrors the trainer's surplusEnergy): spawn + extensions full, containers/storage at
+  // least half full, under 1000 energy of construction left -> every tick the weakest wall/rampart, no cap.
+  if (!dying && (lowestDefense || lowestAbove) && !(worst && worstFrac < REPAIR_URGENT) &&
+      surplus(tower.room)) {
+    var lowestAny = !lowestDefense ? lowestAbove : !lowestAbove ? lowestDefense
+      : (lowestDefense.hits <= lowestAbove.hits ? lowestDefense : lowestAbove);
+    target = lowestAny;
+  }
+  // walls/ramparts only from the top 80% of the tank (2026-12-11): keep the tower full; urgent work uses the reserve
+  var keep = DEFENSE_RESERVE;
+  if (target && !dying && lib.isDefense(target)) keep = Math.max(DEFENSE_RESERVE, WALL_KEEP * tower.store.getCapacity(RESOURCE_ENERGY));
+  if (target && (dying || tower.store.getUsedCapacity(RESOURCE_ENERGY) > keep)) tower.repair(target);
 };

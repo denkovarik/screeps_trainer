@@ -12,11 +12,11 @@ import {
   BUILDER_NUM_ACTIONS, GENERAL_NUM_ACTIONS, GENERAL_NUM_STATES, GENERALIST, HarvesterEnv, NUM_ACTIONS, NUM_STATES,
   TRANSPORTER_NUM_ACTIONS, UPGRADER_NUM_ACTIONS, bestValid, isValidAction,
   stateNames, vocabFor, type ResetOptions,
-  defenseValue, reserveBonus, SPAWN_CHARGE, WEALTH_WEIGHTS,
+  CONSTRUCTION_WEIGHT, defenseValue, reserveBonus, SPAWN_CHARGE, WEALTH_WEIGHTS,
 } from "./env.js";
 import { BodyEvolver } from "./evolve.js";
 import { PlacementEvolver, readProgress, type PlacementElite } from "./place.js";
-import { scriptedBuilderAction, scriptedGovernor } from "./governor.js";
+import { BUILDER_FILL_ACTIONS, builderFillPhase, scriptedBuilderAction, scriptedGovernor } from "./governor.js";
 import { QLearner } from "./qlearn.js";
 import { BuildOrderEvolver, withPriority } from "./buildorder.js";
 import { DefenseEvolver, planToJSON, type DefensePlan } from "./defense.js";
@@ -124,6 +124,7 @@ type Option = {
   reward: number;    // within-option discounted return
   gammaPow: number;  // gamma^k for the option so far
   ticks: number;
+  fillFrom?: number; // a builder fill option (stored vs harvest): its store when chosen -- credited for what it gathers
 };
 
 // One greedy defense-plan lap every N training episodes (rl/defense.ts); DEFENSE_EVAL_EVERY=0 turns plan
@@ -461,9 +462,16 @@ export class TrainingRun {
     for (const c of this.env.world.creeps) {
       // Builders are SCRIPTED (no table, no learning): fill -> build while a
       // site exists, trained-harvester behavior otherwise.
+      // ...except WHERE they fill (stored vs harvest), which the builder table learns like any option.
+      let fillOnly = false;
       if (c.role === "builder" && !GENERALIST) {
-        actions.set(c.id, scriptedBuilderAction(this.env, c, this.agent, this.buildersFilling));
-        continue;
+        const scripted = scriptedBuilderAction(this.env, c, this.agent, this.buildersFilling, this.builder);
+        if (!builderFillPhase(this.env, c, this.buildersFilling)) {
+          this.options.delete(c.id);
+          actions.set(c.id, scripted);
+          continue;
+        }
+        fillOnly = true;
       }
       let opt = this.options.get(c.id);
       if (!opt) {
@@ -475,13 +483,17 @@ export class TrainingRun {
         const vocab = vocabFor(c.role);
         const eps = learns(c.role) ? this.epsilon : 0;
         let action: number;
-        if (Math.random() < eps) {
+        if (fillOnly) {
+          const [a0, a1] = BUILDER_FILL_ACTIONS;
+          action = Math.random() < eps ? (Math.random() < 0.5 ? a0 : a1)
+            : agent.q[s * agent.numActions + a1] > agent.q[s * agent.numActions + a0] ? a1 : a0;
+        } else if (Math.random() < eps) {
           const valid = vocab.map((a, i) => isValidAction(c, a, s) ? i : -1).filter(i => i >= 0);
           action = valid.length > 0 ? valid[Math.floor(Math.random() * valid.length)] : 0;
         } else {
           action = bestValid(agent, s, c, vocab);
         }
-        opt = { action, state: s, reward: 0, gammaPow: 1, ticks: 0 };
+        opt = { action, state: s, reward: 0, gammaPow: 1, ticks: 0, fillFrom: fillOnly ? c.store : undefined };
         this.options.set(c.id, opt);
       }
       actions.set(c.id, opt.action);
@@ -521,7 +533,14 @@ export class TrainingRun {
       const optionOver =
         sNow !== opt.state || done || opt.ticks >= TrainingRun.OPTION_TICK_CAP;
       if (optionOver) {
-        if (learns(c.role)) {
+        if (learns(c.role) && opt.fillFrom !== undefined) {
+          // A BUILDER'S FILL CHOICE (stored vs harvest) is judged on its own: the building that follows is scripted and
+          // earns nothing in this table, so bootstrapping from the next state would read columns the builder never
+          // uses (they sit at the optimistic init and made mining look better than withdrawing). Credit the energy
+          // gathered at the building rate it's headed for, and end the option there.
+          const gathered = Math.max(0, c.store - opt.fillFrom);
+          agentFor(c.role).update(opt.state, opt.action, opt.reward + opt.gammaPow * gathered * CONSTRUCTION_WEIGHT, sNow, true, opt.gammaPow);
+        } else if (learns(c.role)) {
           agentFor(c.role).update(opt.state, opt.action, opt.reward, sNow, done, opt.gammaPow);
         }
         this.options.delete(c.id);
@@ -740,6 +759,18 @@ export class TrainingRun {
     return Math.round(lap.total * 10) / 10;
   }
 
+  /** THE STARTING TABLES SET THE BAR (Dennis, 2026-12-11): a --continue run scores the tables it starts from before
+   *  learning anything, and only a test lap that BEATS that gets saved. Before this the first test lap was always "best
+   *  so far", so a run that only made things worse still overwrote policies/ with its least-bad tables. Episode 0 in
+   *  best = the starting tables (nothing beat them). Averaged over `laps` greedy laps. */
+  seedBestFromStart(laps = 2): number {
+    let sum = 0;
+    for (let i = 0; i < laps; i++) sum += this.greedyScore();
+    const score = Math.round(sum / laps * 10) / 10;
+    this.best = { score, episode: 0, tables: this.allTables().map(q => JSON.stringify(q.toJSON())) };
+    return score;
+  }
+
   /** Test the current tables; keep a copy if they beat the best so far. Call at an episode end. */
   checkBest(): { score: number; best: number; isBest: boolean } {
     const score = this.greedyScore();
@@ -858,7 +889,7 @@ export class GreedyLap {
     const acts = new Map<string, number>();
     for (const c of env.world.creeps) {
       if (c.role === "builder" && !GENERALIST) {
-        acts.set(c.id, scriptedBuilderAction(env, c, run.agent, this.filling));
+        acts.set(c.id, scriptedBuilderAction(env, c, run.agent, this.filling, run.builder));
         continue;
       }
       const agent = GENERALIST ? run.general : c.role === "harvester" ? run.agent
@@ -868,6 +899,12 @@ export class GreedyLap {
     const r = env.stepAll(acts);
     for (const v of r.rewards.values()) this.total += v;
     const dv = defenseValue(env.world);
+    const rp = env.rewardParts, add = (k: string, v: number) => { if (v) rp[k] = (rp[k] ?? 0) + v; };
+    add("lap:defense", dv - this.defensePrev);
+    add("lap:tower", -(env.world.towerEnergySpent - this.towerSpentPrev) * WEALTH_WEIGHTS.tower);
+    add("lap:spawning", -(env.world.energySpentSpawning - this.spawnSpentPrev) * SPAWN_CHARGE);
+    add("lap:reserve", reserveBonus(env.world));
+    add("lap:killed", -(env.world.killedValue - this.killedPrev) * DEATH_WEIGHT);
     this.total += dv - this.defensePrev;
     this.defensePrev = dv;
     this.total -= (env.world.towerEnergySpent - this.towerSpentPrev) * WEALTH_WEIGHTS.tower;

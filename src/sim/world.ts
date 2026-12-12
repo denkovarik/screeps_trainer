@@ -717,7 +717,18 @@ export function setContainerTarget(n: number): void {
 // (the human's budget rule). The repair sink is a decaying wall placed for
 // testing that rule.
 export const TOWER_STAGE = 6;
-export const TOWER_RESERVE = 500;      // energy kept for shooting, never repaired away
+export const TOWER_RESERVE = 500;
+export const TOWER_WALL_KEEP = 0.8;
+export const SURPLUS_RESERVE = 0.5;        // surplus mode: containers/storage at least half full...
+export const SURPLUS_MAX_PENDING = 1000;   // ...and less than this much energy of construction left to fund
+/** The room has energy to spare for walls: spawn + extensions full, the reserve at least SURPLUS_RESERVE full, and
+ *  under SURPLUS_MAX_PENDING energy of construction still to fund. */
+export function surplusEnergy(world: World): boolean {
+  if (!spawnEnergyFull(world) || reserveFrac(world) < SURPLUS_RESERVE) return false;
+  let pending = 0;
+  for (const site of world.constructionSites) pending += Math.max(0, site.cost - site.progress);
+  return pending < SURPLUS_MAX_PENDING;
+}   // walls/ramparts are repaired only while the tower is above 80% full      // energy kept for shooting, never repaired away
 export let invadersEnabled = false;
 // INVADERS=0 (or the trainer's --no-invaders) keeps them off whatever a mode asks for (Dennis, 2026-12-06: a
 // tower can't even be placed before RCL3, so raids at RCL1 teach nothing but losing).
@@ -1325,6 +1336,11 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
   const submitted = new Set(moves.map(m => m.creep));
   for (const creep of world.creeps) {
     if (submitted.has(creep) || creep.fatigue > 0) continue;
+    // A creep that's WORKING this tick (mining, upgrading, building, a transfer...) holds its tile (Dennis,
+    // 2026-12-11: at the top source, whose mining spots sit on the main road, miners kept getting shoved off by
+    // stuck haulers, walked back, got shoved again -- everyone dodging, nobody mining). Only true idlers yield.
+    const own = intents.get(creep.id);
+    if (own && own.type !== "idle") continue;
     const jammed = world.creeps.some(n => n !== creep &&
       (n.stuckTicks ?? 0) >= 2 &&
       Math.abs(n.x - creep.x) <= 1 && Math.abs(n.y - creep.y) <= 1);
@@ -1606,9 +1622,24 @@ export function stepWorld(world: World, intents: Map<string, CreepIntent> = new 
       if (!dying && lowestAbove && (!worst || (worst !== lowestDefense && worst.frac >= REPAIR_URGENT)) &&
           spawnEnergyFull(world) &&
           world.tick % slowInterval(planOf(world).towerSlowEvery, reserveFrac(world)) === 0) worst = lowestAbove;
+      // SURPLUS MODE (Dennis, 2026-12-11: "when there's plenty of energy, repair the walls and ramparts until they're
+      // at their max hit points -- provided there aren't a bunch of construction sites pending"): spawn + extensions
+      // full, containers/storage at least SURPLUS_RESERVE full, under SURPLUS_MAX_PENDING energy of building left ->
+      // every tick, the weakest wall/rampart, no cap. Urgent work (dying rampart, worn road/container) still first,
+      // and the 80% keep (below) still holds. bot/tower.js mirrors.
+      const lowestAny = lowestDefense && lowestAbove
+        ? (lowestDefense.hp.hits <= lowestAbove.hp.hits ? lowestDefense : lowestAbove) : (lowestDefense ?? lowestAbove);
+      if (!dying && lowestAny && (!worst || worst === lowestDefense || worst === lowestAbove || worst.frac >= REPAIR_URGENT) &&
+          surplusEnergy(world)) worst = lowestAny;
       if (worst) {
         const ws = world.room.structures.find(s2 => s2.id === worst!.id);
-        if (ws && (se.energy > TOWER_RESERVE || dying)) {
+        // Walls/ramparts only from the top TOWER_WALL_KEEP of the tank (Dennis, 2026-12-11: "the tower isn't kept full
+        // of energy when there's a ton in the containers"): with the 30k floor, decaying ramparts kept the tower
+        // spending everything above its 500 reserve, so it sat at 50% for thousands of ticks. Urgent work (a dying
+        // rampart, worn roads/containers) still runs down to the reserve. bot/tower.js mirrors.
+        const onWall = worst === lowestDefense || worst === lowestAbove || worst === lowestAny;
+        const keep = onWall ? Math.max(TOWER_RESERVE, TOWER_WALL_KEEP * se.capacity) : TOWER_RESERVE;
+        if (ws && (se.energy > keep || dying)) {
           const range = Math.max(Math.abs(ws.x - st.x), Math.abs(ws.y - st.y));
           se.energy -= 10;
           world.towerEnergySpent += 10;

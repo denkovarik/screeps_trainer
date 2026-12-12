@@ -28,7 +28,10 @@ export type Genome = BodySpec;
 export type Elite = { genome: Genome; fitness: number };
 
 function output(c: SimCreep): number {
-  if (c.role === "harvester") return c.mined;
+  // harvester: only energy it PUT somewhere -- containers, storage, spawn, extensions, tower -- or spent on the
+  // controller / construction (Dennis, 2026-12-11: "energy should not count until it's placed in a container or
+  // storage"). Scoring raw mining bred 8-WORK/4-CARRY bodies that dropped most of what they mined.
+  if (c.role === "harvester") return Object.values(c.deliveredBy).reduce((a, b) => a + b, 0) + c.upgraded;
   if (c.role === "upgrader") return c.upgraded;
   if (c.role === "builder") return c.deliveredBy.construction ?? 0;
   // transporter: everything it put INTO structures, wherever they were

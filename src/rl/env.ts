@@ -11,7 +11,7 @@
 // congestion training comes from the swarm itself.
 import { DANGER_RANGE, inDanger, haulableEnergy, balanceError, BUILDER_ACTIONS, buffers, GENERAL_ACTIONS, HARVESTER_ACTIONS, isInTheWay, macroIntent, PRIMARY_SINKS, primarySinkFree, TRANSPORTER_ACTIONS, UPGRADER_ACTIONS } from "../sim/macros.js";
 import {
-  BODY_MENU, CREEP_LIFESPAN, loadWorld, repairTargets, stepWorld, trySpawnCreep,
+  BODY_MENU, CREEP_LIFESPAN, HARVEST_PER_TICK, loadWorld, repairTargets, stepWorld, trySpawnCreep,
   UPGRADE_RANGE, DEFENSE_TYPES, reserveFrac, type World,
 } from "../sim/world.js";
 import type { BodySpec, CreepIntent, CreepRole, SimCreep } from "../shared.js";
@@ -109,6 +109,13 @@ export const PARK_BONUS = 0.05;
 // a full container into an empty one is then REAL earned wealth, and
 // overstuffing one container pays less and less.
 export const CONTAINER_NEED_SPAN = 0.2;
+// SPAWN NEED (2026-12-11): the same need weighting for the spawn and extensions. A deposit there is worth
+// SPAWN_NEED_SPAN more the emptier they are (spawn + extensions together: +0.4 when empty, +0 when full). Without it,
+// with near-empty containers (withdraw costs 0.6), feeding an extension (0.8) and "balancing" into an empty controller
+// container (0.6 + container need) both netted ~+0.2, learning noise flipped full transporters to balance, the spawn
+// starved and the colony died at the first raid. The starve charge couldn't fix it: every hauler pays it, whatever it
+// chooses.
+export const SPAWN_NEED_SPAN = 0.4;
 // Distance discipline (Dennis, 2026-07-12: "maximize the energy they
 // transport while minimizing the distance they travel"): transporters pay
 // per tile moved. Aimless shuttling — wealth-neutral container loops —
@@ -125,6 +132,40 @@ export const TOWER_TOPOFF_PENALTY = 0.1;
 // its DEPRECIATION is the ongoing cost it must out-earn to be worth having.
 export const creepValue = (c: SimCreep) => c.bodyCost * (c.ttl / CREEP_LIFESPAN);
 
+// The carry bucket: 0 empty, 1 partial, 2 FULL. For a creep with WORK, "full" starts when the next harvest swing
+// (2/WORK) no longer fits (Dennis, 2026-12-11: harvesters kept mining at nearly-full and the overflow dropped on the
+// ground and rotted). It's what the creep SEES; what it does about it -- unload now, or take one more swing -- is
+// learned, with DROP_CHARGE pricing the spill. bot/lib.js stateOf mirrors this.
+export function carryBucket(creep: SimCreep): number {
+  if (creep.store === 0) return 0;
+  const swing = creep.body && creep.body.work > 0 ? HARVEST_PER_TICK * creep.body.work : 1;
+  return creep.storeCapacity - creep.store < swing ? 2 : 1;
+}
+// Energy a creep mines and lets fall to the ground is charged at the container tier: mined energy is worth nothing
+// until it's PLACED (Dennis, 2026-12-11: "energy should not count until it's placed in a container or storage"),
+// and spilling it is a loss. A transporter that scoops the pile up later still earns its delivery.
+export const DROP_CHARGE = 0.6;
+// UNMINED ENERGY (Dennis, 2026-12-11: "whatever energy was left over right before the reset ... so they learn that
+// they have to mine everything they can"). A source refills to full every 300 ticks; what's still in it then is gone.
+// At each refill, the leftover is charged to the harvesters homed on that source (all harvesters if none is), split
+// by WORK parts. Small on purpose -- a nudge, not the main signal: 0.1 per energy, so a whole untouched 3000-energy
+// source costs 300, about what delivering 500 energy to the spawn earns.
+export const WASTE_CHARGE = 0.1;
+// Mining by anyone but a harvester (an upgrader or builder that chose "harvest") is charged like a withdrawal from a
+// container: energy in a source is the colony's either way, so taking it isn't free. Before this, a withdrawal cost
+// 0.6/energy and mining cost nothing, so the reward itself taught upgraders and builders to crowd the sources.
+export const NONHARVESTER_MINE_CHARGE = 0.6;
+// What a HARVESTER earns per energy placed (Dennis, 2026-12-11): spawn and extensions most, then container, storage
+// and tower equally, then a construction site last. Distance is priced by the deliver macro (sim/macros.ts
+// DELIVER_RANK x 0.95/tile) and by the time a long walk costs. Other roles keep WEALTH_WEIGHTS.
+// ...except that energy BANKED in a container or storage while no transporter is alive is worth only BANK_NO_HAULERS:
+// nobody will move it on to the spawn (Dennis, 2026-12-11: "if there are no transporters, the harvesters can learn
+// to move their energy directly to the spawn or extensions"). Feeding pays the full 1.0 either way.
+export const BANK_NO_HAULERS = 0.3;
+export const HARVESTER_DEPOSIT_WEIGHTS: Record<string, number> = {
+  spawn: 1.0, extension: 1.0, container: 0.7, storage: 0.7, tower: 0.7, construction: 0.5,
+};
+
 // State: carry bucket (empty / partial / full) x a context bit x
 // am-I-in-upgrade-range-of-the-controller. The context bit is role-specific:
 // harvesters see "is there anywhere to dump", upgraders see "is there stored
@@ -135,7 +176,15 @@ export const creepValue = (c: SimCreep) => c.bodyCost * (c.ttl / CREEP_LIFESPAN)
 // Deliberately still tiny; the macro layer owns all other spatial reasoning.
 // DANGER (2026-12-10, learned fleeing): the top bit -- an invader within DANGER_RANGE. States 0..11 are the
 // old safe layout unchanged, 12..23 the same situations under threat, where "flee" becomes choosable.
-export const SAFE_STATES = 12;
+// HAULERS (Dennis, 2026-12-11: "give the creeps an idea of the other types of creeps ... if there are no transporters
+// the harvesters can learn to move their energy directly to the spawn or extensions, otherwise they're safe dumping
+// it in the nearest container"): the next bit up -- is any transporter alive. States 0..11 no haulers, 12..23 with
+// haulers, each half as before; 24..47 the same under DANGER.
+// For TRANSPORTERS that bit means "spawn + extensions at least SPAWN_LOW_FRAC full" instead (they'd always see
+// themselves): states 0..11 = the spawn is LOW, 12..23 = it isn't. stateNames still prints it as "/no-haulers".
+export const SPAWN_LOW_FRAC = 0.5;
+export const BASE_STATES = 12;
+export const SAFE_STATES = BASE_STATES * 2;
 export const NUM_STATES = SAFE_STATES * 2;
 export { DANGER_RANGE };
 export const NUM_ACTIONS = HARVESTER_ACTIONS.length;       // 3
@@ -179,8 +228,8 @@ export function vocabFor(role: CreepRole) {
 // energy, a full one cannot GATHER more. Without this, a policy can choose
 // physical no-ops — e.g. empty transporters picking "fill" and standing at
 // the spawn transferring nothing.
-const SPEND_ACTIONS = new Set(["deliver", "upgrade", "build", "fill", "balance"]);
-const GAIN_ACTIONS = new Set(["harvest", "withdraw", "refuel", "loadup"]);
+const SPEND_ACTIONS = new Set(["deliver", "feed", "bank", "upgrade", "build", "fill", "balance"]);
+const GAIN_ACTIONS = new Set(["harvest", "withdraw", "refuel", "loadup", "stored"]);
 
 // Body masking: harvesting, building and upgrading need a WORK part; refuel may pick a source, so it does too
 // (a WORK-less creep gathers with loadup). Every creep the sim spawns has CARRY, so nothing masks on that.
@@ -211,7 +260,8 @@ export function stateNames(): string[] {
   const sink = ["sinks-full", "sink-free"];
   const at = ["afield", "at-ctrl"];
   const names: string[] = [];
-  for (const d of ["", "/DANGER"]) for (const c of carry) for (const s of sink) for (const a of at) names.push(`${c}/${s}/${a}${d}`);
+  for (const d of ["", "/DANGER"]) for (const h of ["/no-haulers", ""]) for (const c of carry) for (const s of sink)
+    for (const a of at) names.push(`${c}/${s}/${a}${h}${d}`);
   return names;
 }
 
@@ -285,6 +335,11 @@ export class HarvesterEnv {
   private prevDeliveredBy = new Map<string, Record<string, number>>();
   private prevWithdrewBy = new Map<string, Record<string, number>>();
   private prevUpgraded = new Map<string, number>();
+  private prevDropped = new Map<string, number>();
+  private prevSourceWasted = new Map<string, number>();
+  private prevMined = new Map<string, number>();
+  /** Running totals of every reward part, summed over all creeps (diagnostics: which charge dominates). */
+  rewardParts: Record<string, number> = {};
   // Consecutive do-nothing ticks per creep (no move, no store change).
   private idleStreak = new Map<string, number>();
   private prevInWay = new Map<string, boolean>();
@@ -328,6 +383,10 @@ export class HarvesterEnv {
     this.prevDeliveredBy.clear();
     this.prevWithdrewBy.clear();
     this.prevUpgraded.clear();
+    this.prevDropped.clear();
+    this.prevSourceWasted.clear();
+    this.prevMined.clear();
+    this.rewardParts = {};
     this.idleStreak.clear();
     this.prevInWay.clear();
     this.prevFillDep.clear();
@@ -398,18 +457,36 @@ export class HarvesterEnv {
         work: w.constructionSites.length > 0 || repairTargets(w, false).length > 0 ? 1 : 0,
       };
     }
-    const carry = creep.store === 0 ? 0 : creep.store < creep.storeCapacity ? 1 : 2;
+    const carry = carryBucket(creep);
     const ctrl = w.room.controller;
     const at = Math.max(Math.abs(creep.x - ctrl.x), Math.abs(creep.y - ctrl.y)) <= UPGRADE_RANGE ? 1 : 0;
     const { sink, haul, work } = this.roomBits;
     return ((((carry * 4 + bodyProfile(creep.body)) * 2 + sink) * 2 + haul) * 2 + work) * 2 + at;
   }
 
+  /** This tick's charge per creep for source energy lost to regen (WASTE_CHARGE): the leftover of each source that
+   *  just refilled, split by WORK among the harvesters homed on it (all harvesters if none is). */
+  private chargeUnmined(): Map<string, number> {
+    const out = new Map<string, number>();
+    const w = this.world;
+    for (const [srcId, total] of w.sourceWasted) {
+      const lost = total - (this.prevSourceWasted.get(srcId) ?? 0);
+      this.prevSourceWasted.set(srcId, total);
+      if (lost <= 0) continue;
+      const harvesters = w.creeps.filter(c => c.role === "harvester" && c.body.work > 0);
+      const homed = harvesters.filter(c => c.homeId === srcId);
+      const crew = homed.length ? homed : harvesters;
+      const work = crew.reduce((a, c) => a + c.body.work, 0);
+      for (const c of crew) out.set(c.id, (out.get(c.id) ?? 0) + WASTE_CHARGE * lost * c.body.work / work);
+    }
+    return out;
+  }
+
   stateOf(creep: SimCreep, roleOverride?: CreepRole): number {
     if (GENERALIST && !roleOverride) return this.generalState(creep);
     const role = roleOverride ?? creep.role;
     const ctrl = this.world.room.controller;
-    const carry = creep.store === 0 ? 0 : creep.store < creep.storeCapacity ? 1 : 2;
+    const carry = carryBucket(creep);
     // The context bit is role-specific: harvesters see "anywhere to dump",
     // upgraders see "stored energy to take", builders see "site to build",
     // transporters see "do the primary sinks (spawn/ext/tower) need energy".
@@ -423,7 +500,12 @@ export class HarvesterEnv {
       ? (haulableEnergy(this.world) ? 1 : 0)
       : (Math.max(Math.abs(creep.x - ctrl.x), Math.abs(creep.y - ctrl.y)) <= UPGRADE_RANGE ? 1 : 0);
     const danger = inDanger(this.world, creep) ? 1 : 0;
-    return danger * SAFE_STATES + (carry * 2 + context) * 2 + bit3;
+    // for a TRANSPORTER the haulers bit would always be 1 (it counts itself), so it carries SPAWN NOT LOW instead:
+    // 0 = spawn + extensions under half full (2026-12-11, after learned tables kept choosing "balance" while the spawn
+    // starved -- "has some room" alone couldn't tell a topped-up spawn from an empty one)
+    const haulers = role === "transporter" ? (this.primaryFill() >= SPAWN_LOW_FRAC ? 1 : 0)
+      : this.world.creeps.some(c => c.role === "transporter") ? 1 : 0;
+    return danger * SAFE_STATES + haulers * BASE_STATES + (carry * 2 + context) * 2 + bit3;
   }
 
   spawnerState(): number {
@@ -490,6 +572,7 @@ export class HarvesterEnv {
     // Snapshot pre-step position/store to detect do-nothing ticks.
     const before = new Map<string, { x: number; y: number; store: number }>();
     for (const c of this.world.creeps) before.set(c.id, { x: c.x, y: c.y, store: c.store });
+    const spawnNeed = SPAWN_NEED_SPAN * (1 - this.primaryFill());
 
     const intents = new Map<string, CreepIntent>();
     for (const c of this.world.creeps) {
@@ -508,14 +591,19 @@ export class HarvesterEnv {
     const bufs = buffers(this.world);
     const bufferStock = bufs.some(b => b.energy > 0);
     const balanceErr = balanceError(this.world);
+    const wasteCharge = this.chargeUnmined();
+    const haulersAlive = this.world.creeps.some(c => c.role === "transporter");
     for (const c of this.world.creeps) {
       const prevBy = this.prevDeliveredBy.get(c.id) ?? {};
       const prevWd = this.prevWithdrewBy.get(c.id) ?? {};
       let earned = 0;
       for (const [type, total] of Object.entries(c.deliveredBy)) {
         const delta = total - (prevBy[type] ?? 0);
-        earned += delta * (type === "construction" ? CONSTRUCTION_WEIGHT
-                                                   : WEALTH_WEIGHTS[type] ?? 0);
+        earned += delta * (c.role === "harvester" && !GENERALIST
+                             ? ((type === "container" || type === "storage") && !haulersAlive ? BANK_NO_HAULERS : HARVESTER_DEPOSIT_WEIGHTS[type] ?? 0)
+                           : type === "construction" ? CONSTRUCTION_WEIGHT
+                           : WEALTH_WEIGHTS[type] ?? 0)
+                 + (type === "spawn" || type === "extension" ? delta * spawnNeed : 0);
       }
       for (const [type, total] of Object.entries(c.withdrewBy)) {
         earned -= (total - (prevWd[type] ?? 0)) * (WEALTH_WEIGHTS[type] ?? 0);
@@ -528,6 +616,18 @@ export class HarvesterEnv {
       this.prevFillDep.set(c.id, c.fillDeposit);
       this.prevFillWdr.set(c.id, c.fillWithdraw);
       earned += (c.upgraded - (this.prevUpgraded.get(c.id) ?? 0)) * CONTROLLER_WEIGHT;
+      const dropDelta = ((c.dropped ?? 0) - (this.prevDropped.get(c.id) ?? 0)) * DROP_CHARGE;
+      if (dropDelta) this.rewardParts[`${c.role}:~drop`] = (this.rewardParts[`${c.role}:~drop`] ?? 0) - dropDelta;
+      earned -= dropDelta;
+      if (wasteCharge.get(c.id)) this.rewardParts[`${c.role}:~unmined`] = (this.rewardParts[`${c.role}:~unmined`] ?? 0) - wasteCharge.get(c.id)!;
+      earned -= wasteCharge.get(c.id) ?? 0;
+      if (c.role !== "harvester" && !GENERALIST) {
+        const m = (c.mined - (this.prevMined.get(c.id) ?? 0)) * NONHARVESTER_MINE_CHARGE;
+        if (m) this.rewardParts[`${c.role}:~mining`] = (this.rewardParts[`${c.role}:~mining`] ?? 0) - m;
+        earned -= m;
+      }
+      this.prevMined.set(c.id, c.mined);
+      this.prevDropped.set(c.id, c.dropped ?? 0);
       this.prevDeliveredBy.set(c.id, { ...c.deliveredBy });
       this.prevWithdrewBy.set(c.id, { ...c.withdrewBy });
       this.prevUpgraded.set(c.id, c.upgraded);
@@ -544,7 +644,8 @@ export class HarvesterEnv {
       // creeps today -- only transporters are bred without WORK -- but keyed on the body, not a label)
       const hauler = GENERALIST ? c.body.work <= 0 : c.role === "transporter";
       const starve = hauler && movable
-        ? STARVE_PENALTY * starvedWeight : 0;
+        ? STARVE_PENALTY * starvedWeight
+        : 0;
       const topoff = hauler && movable
         ? TOWER_TOPOFF_PENALTY * this.towerDeficitFrac() : 0;
       const unbalance = hauler && movable
@@ -583,6 +684,11 @@ export class HarvesterEnv {
           rec.delivered = { ...c.deliveredBy };
         }
       }
+      const rp = this.rewardParts, add = (k: string, v: number) => { if (v) rp[k] = (rp[k] ?? 0) + v; };
+      add(`${c.role}:earned`, earned); add(`${c.role}:tick`, -TICK_PENALTY); add(`${c.role}:starve`, -starve);
+      add(`${c.role}:topoff`, -topoff); add(`${c.role}:unbalance`, -unbalance); add(`${c.role}:mileage`, -mileage);
+      add(`${c.role}:park`, park); add(`${c.role}:idle`, clogging ? -IDLE_PENALTY : 0);
+      add(`${c.role}:hoard`, streak > IDLE_GRACE && c.store > 0 ? -HOARD_PENALTY : 0);
       rewards.set(c.id,
         earned - TICK_PENALTY - starve - topoff - unbalance - mileage + park -
         (clogging ? IDLE_PENALTY : 0) -
@@ -623,6 +729,17 @@ export class HarvesterEnv {
 
   // Weight of the most valuable primary sink with free capacity — 0 when
   // spawn, extensions, and towers are all topped up. Drives STARVE_PENALTY.
+  /** Spawn + extensions together: energy / capacity (1 when there are none). */
+  primaryFill(): number {
+    let e = 0, cap = 0;
+    for (const s of this.world.room.structures) {
+      if (s.type !== "spawn" && s.type !== "extension") continue;
+      const st = this.world.structureEnergy.get(s.id);
+      if (st) { e += st.energy; cap += st.capacity; }
+    }
+    return cap > 0 ? e / cap : 1;
+  }
+
   starvedSinkWeight(): number {
     let w = 0;
     for (const s of this.world.room.structures) {

@@ -6,21 +6,30 @@
 // part of what a policy should have to learn).
 import type { CreepIntent, SimCreep } from "../shared.js";
 import { idx, stepToward, weightedField } from "./path.js";
-import { BUILD_PRIORITY, BUILD_RANGE, UPGRADE_RANGE, defenseTargets, moveCostGrid, planOf, repairTargets, type World } from "./world.js";
+import { BUILD_PRIORITY, BUILD_RANGE, HARVEST_PER_TICK, UPGRADE_RANGE, defenseTargets, moveCostGrid, planOf, repairTargets, type World } from "./world.js";
 import { orderedSite } from "../rl/buildorder.js";
 
-export type MacroAction = "harvest" | "deliver" | "withdraw" | "refuel" | "build" | "upgrade" | "loadup" | "fill" | "balance" | "flee";
+export type MacroAction = "harvest" | "deliver" | "feed" | "bank" | "withdraw" | "refuel" | "stored" | "build" | "upgrade" | "loadup" | "fill" | "balance" | "flee";
 
 // Per-role action vocabularies: harvesters bring energy in, upgraders REFUEL
 // (nearest of: usable source, or container/storage with energy — so a
 // blocked/far source loses to a close buffer) and pump the controller,
 // builders turn carried energy into structures (scripted; vocabulary used
 // for intent dispatch).
-export const HARVESTER_ACTIONS: MacroAction[] = ["harvest", "deliver", "upgrade", "flee"];
-export const UPGRADER_ACTIONS: MacroAction[] = ["refuel", "upgrade", "flee"];
-// Builders REFUEL like upgraders (closest of container/storage/source) when
-// stocking up for a build.
-export const BUILDER_ACTIONS: MacroAction[] = ["refuel", "build", "deliver", "upgrade", "flee"];
+// "build" (Dennis, 2026-12-11): with the containers full and nowhere to put energy, a harvester can learn to spend it
+// on a construction site instead (no site: it upgrades the controller). bot/role.harvester.js mirrors.
+// "feed" / "bank" (Dennis, 2026-12-11): deliver split in two so the table learns WHEN to take energy straight to the
+// spawn/extensions (FEED) and when to drop it in the nearest container/storage/tower for the transporters (BANK) --
+// with the haulers bit in its state (rl/env.ts) it can tell whether anyone else will move it.
+export const HARVESTER_ACTIONS: MacroAction[] = ["harvest", "feed", "bank", "upgrade", "build", "flee"];
+// WHERE TO GET ENERGY IS LEARNED (Dennis, 2026-12-11: "mining should be left to the harvesters, and builders and
+// upgraders should get their energy from containers -- and this needs to be learned"). The old single "refuel"
+// (closest of source or container, a fixed rule) is split in two choices: STORED = withdraw from a container or
+// storage, HARVEST = mine a source. Mining by a non-harvester is priced like a withdrawal (rl/env.ts
+// NONHARVESTER_MINE_CHARGE), so neither is free and the table learns which pays.
+export const UPGRADER_ACTIONS: MacroAction[] = ["stored", "harvest", "upgrade", "flee"];
+// Builders: the scripted fill/build cycle stays, but WHERE they fill (stored vs harvest) is the builder table's choice.
+export const BUILDER_ACTIONS: MacroAction[] = ["stored", "harvest", "build", "deliver", "upgrade", "flee"];
 // Transporters are the colony's circulation: LOADUP from the fullest buffer,
 // FILL the spawn -> extension -> tower ladder, BALANCE into the emptiest
 // buffer. WHEN to do which is learned (q.transporter).
@@ -31,6 +40,7 @@ export const TRANSPORTER_ACTIONS: MacroAction[] = ["loadup", "fill", "balance", 
 // carries its body profile, so specialization is learned rather than assigned at spawn.
 export const GENERAL_ACTIONS: MacroAction[] = ["harvest", "refuel", "loadup", "fill", "deliver", "balance", "build", "upgrade"];
 export const BUFFER_TYPES = ["container", "storage"];
+const GENERALIST_HARVEST_BUILD = false;
 export const PRIMARY_SINKS = ["spawn", "extension", "tower"];
 
 type BufferInfo = { id: string; x: number; y: number; energy: number; capacity: number };
@@ -237,34 +247,33 @@ function committedSource(world: World, creep: SimCreep): Target | null {
   return null;
 }
 
-// Delivery priority (Dennis's ladder, 2026-07-12): spawn, extensions, TOWER
-// (keep defenses armed), container, storage as the deepest sink.
-const DELIVERY_PRIORITY = ["spawn", "extension", "tower", "container", "storage"];
-// Division of labor (Dennis, 2026-07-12): while transporters handle
-// distribution, harvesters SHORT-HAUL — bank at the (source-adjacent)
-// containers and get straight back to mining.
-const SHORT_HAUL_PRIORITY = ["container", "storage", "spawn", "extension", "tower"];
+// (The fixed delivery ladders -- spawn-first, and container-first "short-haul" -- were replaced 2026-12-11 by the
+// ranked, distance-discounted choice in pickDeliveryTarget below.)
 // How long the spawn may stay starved before harvesters stop trusting the
 // transporters and revert to direct delivery (~2 transporter round trips).
 export const STARVATION_GRACE = parseInt(process.env.STARVATION_GRACE ?? "150", 10);
 
+// WHERE A DELIVERY GOES (Dennis, 2026-12-11: "they should put their energy in the closest energy storage structure
+// ... rewarded the most for the spawn or the extensions, then container, storage, tower ... distance has to factor
+// in"). Every structure with free space scores DELIVER_RANK[type] x DELIVER_DISTANCE_DISCOUNT^tiles; the best wins.
+// An extension 5 tiles off (0.77) beats the container under the miner (0.67); a spawn 10 tiles off (0.60) doesn't.
+// The same ranks pay a harvester's deposits (rl/env.ts HARVESTER_DEPOSIT_WEIGHTS). bot/lib.js doDeliver mirrors.
+export const DELIVER_RANK: Record<string, number> = { spawn: 1.0, extension: 1.0, container: 0.7, storage: 0.7, tower: 0.7 };
+export const DELIVER_DISTANCE_DISCOUNT = 0.95;
+export const FEED_TYPES = ["spawn", "extension"];
+export const BANK_TYPES = ["container", "storage", "tower"];
 export function pickDeliveryTarget(world: World, creep: SimCreep): Target | null {
-  const free = (id: string) => {
-    const st = world.structureEnergy.get(id);
-    return st ? st.capacity - st.energy > 0 : false;
-  };
-  const shortHaul =
-    world.creeps.some(c => c.role === "transporter") &&
-    world.primaryStarvedTicks <= STARVATION_GRACE;
-  const priority = shortHaul ? SHORT_HAUL_PRIORITY : DELIVERY_PRIORITY;
-  for (const type of priority) {
-    const candidates = world.room.structures.filter(s => s.type === type && free(s.id));
-    // nearest() returns null when every candidate is unreachable — fall
-    // through to the next priority tier instead of stranding the creep.
-    const target = candidates.length > 0 ? nearest(world, creep, candidates) : null;
-    if (target) return target;
+  let best: Target | null = null;
+  let bestScore = 0;
+  for (const st of world.room.structures) {
+    const rank = DELIVER_RANK[st.type];
+    if (rank === undefined) continue;
+    const se = world.structureEnergy.get(st.id);
+    if (!se || se.capacity - se.energy <= 0) continue;
+    const score = rank * Math.pow(DELIVER_DISTANCE_DISCOUNT, chebyshev(creep.x, creep.y, st.x, st.y));
+    if (score > bestScore) { bestScore = score; best = st; }
   }
-  return null;
+  return best;
 }
 
 // Withdraw priority is the REVERSE of delivery: drain the deep buffers
@@ -513,6 +522,10 @@ function staticMineIntent(world: World, creep: SimCreep): CreepIntent | null {
   if (!src || chebyshev(creep.x, creep.y, src.x, src.y) > 1) return null;
   const under = world.room.structures.find(s => s.type === "container" && s.x === creep.x && s.y === creep.y);
   if (!under) return null;
+  // The container under it is FULL and the creep can't hold another swing: mining on would spill on the ground. Hand
+  // the choice back to the learned policy (deliver somewhere else, upgrade, build...) -- Dennis, 2026-12-11.
+  const ust = world.structureEnergy.get(under.id);
+  if (ust && ust.energy >= ust.capacity && creep.storeCapacity - creep.store < HARVEST_PER_TICK * creep.body.work) return null;
   creep.state = "harvesting";
   creep.targetId = src.id;
   const st = world.sourceEnergy.get(src.id);
@@ -558,6 +571,22 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
       // if every spot is taken, queue toward the source the old way.
       const spot = pickHarvestSpot(world, creep, src);
       return moveToward(world, creep, spot ?? src);
+    }
+    case "feed":
+    case "bank": {
+      // nearest structure of the chosen kind with free space; none -> the other kind (never stranded with energy)
+      const kinds = action === "feed" ? FEED_TYPES : BANK_TYPES;
+      const pick = (types: string[]) => {
+        const c = world.room.structures.filter(st => types.includes(st.type) &&
+          ((world.structureEnergy.get(st.id)?.capacity ?? 0) - (world.structureEnergy.get(st.id)?.energy ?? 0)) > 0);
+        return c.length ? nearest(world, creep, c) : null;
+      };
+      const st = pick(kinds) ?? pick(action === "feed" ? BANK_TYPES : FEED_TYPES);
+      creep.state = "delivering";
+      if (!st) { creep.targetId = "none"; return { type: "idle" }; }
+      creep.targetId = st.id;
+      if (chebyshev(creep.x, creep.y, st.x, st.y) <= 1) return { type: "transfer", structureId: st.id };
+      return moveToward(world, creep, st);
     }
     case "deliver": {
       creep.state = "delivering";
@@ -733,6 +762,18 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
       if (chebyshev(creep.x, creep.y, t.x, t.y) <= 1) return { type: "transfer", structureId: t.id };
       return moveToward(world, creep, t);
     }
+    case "stored": {
+      // Withdraw from the nearest container/storage holding energy. Nothing stored anywhere: mine instead (there's
+      // nothing else to take). bot/lib.js doStored mirrors.
+      const bufs = world.room.structures.filter(st => (st.type === "container" || st.type === "storage") &&
+        (world.structureEnergy.get(st.id)?.energy ?? 0) > 0);
+      const buf = bufs.length > 0 ? nearest(world, creep, bufs) : null;
+      if (!buf) return macroIntentRaw(world, creep, "harvest");
+      creep.state = "withdrawing";
+      creep.targetId = buf.id;
+      if (chebyshev(creep.x, creep.y, buf.x, buf.y) <= 1) return { type: "withdraw", structureId: buf.id };
+      return moveToward(world, creep, buf);
+    }
     case "refuel": {
       // Nearest energy, source or buffer: a usable source competes with
       // containers/storage that hold energy; closest by path wins, so a
@@ -768,6 +809,18 @@ function macroIntentRaw(world: World, creep: SimCreep, action: MacroAction): Cre
       return moveToward(world, creep, target);
     }
     case "build": {
+      // a harvester's build: a construction site, else the controller (never repair -- that's the builders' job)
+      if (creep.role === "harvester" && !GENERALIST_HARVEST_BUILD) {
+        const site = world.constructionSites.filter(st => st.progress < st.cost);
+        if (site.length === 0 || creep.store === 0) return macroIntentRaw(world, creep, "upgrade");
+        const pri = BUILD_PRIORITY.find(t => site.some(x => x.type === t));
+        const pool = pri ? site.filter(x => x.type === pri) : site;
+        const t = orderedSite(pool, world.buildOrder) ?? nearest(world, creep, pool) ?? pool[0];
+        creep.state = "building";
+        creep.targetId = t.id;
+        if (chebyshev(creep.x, creep.y, t.x, t.y) <= BUILD_RANGE) return { type: "build", siteId: t.id };
+        return moveToward(world, creep, { id: t.id, x: t.x, y: t.y });
+      }
       creep.state = "building";
       const open = world.constructionSites.filter(st => st.progress < st.cost);
       // build or repair (user, 2026-12-06): something about to be lost (below REPAIR_FIRST) is repaired first;
